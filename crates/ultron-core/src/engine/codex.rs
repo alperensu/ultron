@@ -25,6 +25,9 @@ use crate::events::EngineEvent;
 /// Codex motoru.
 pub struct CodexEngine {
     cfg: EngineConfig,
+    /// Ultron hafıza aracını sunan `ultron` ikilisi (mutlak yol); `None` ise yanındaki `ultron.exe`.
+    /// `None`: varsayılan çözümleme; `Some(None)`: açıkça verilen ama geçersiz yol (sunucu YOK).
+    memory_tool: Option<Option<PathBuf>>,
 }
 
 /// Yerleşik Codex talimatlarına dokunmadan kullanıcı isteminin önüne ekler.
@@ -35,7 +38,20 @@ pub(crate) fn prepend_instructions(spec: &mut CommandSpec, instructions: &str) {
 
 impl CodexEngine {
     pub fn new(cfg: EngineConfig) -> Self {
-        Self { cfg }
+        Self { cfg, memory_tool: None }
+    }
+
+    /// Hafıza aracı için harness ikilisini açıkça verir (`validate_memory_binary` geçmezse yok sayılır).
+    pub fn with_memory_tool(mut self, ultron: PathBuf) -> Self {
+        self.memory_tool = Some(crate::memory::tools::validate_memory_binary(&ultron).then_some(ultron));
+        self
+    }
+
+    fn memory_binary(&self) -> Option<PathBuf> {
+        match &self.memory_tool {
+            None => crate::memory::tools::default_memory_binary(),
+            Some(explicit) => explicit.clone().filter(|p| crate::memory::tools::validate_memory_binary(p)),
+        }
     }
 }
 
@@ -121,6 +137,21 @@ impl Engine for CodexEngine {
         let servers = probe_cli(&program, &req.cwd, &["mcp".into(), "list".into(), "--json".into()])?;
         let disabled = disabled_mcp_override(&servers)?;
         cmd.args(["-c", &disabled]);
+        // Yalnız harness hafıza sunucusu eklenir. Ad çakışması birleştirme riskidir: tur reddedilir.
+        // Desteklenmeyen CLI'da sunucu hiç bildirilmez (izinler gevşemez, araç kullanılamaz kalır).
+        if let Some(ultron) = self.memory_binary() {
+            anyhow::ensure!(
+                !crate::memory::tools::codex_list_has_server(&servers),
+                "Codex MCP yapılandırmasında ayrılmış hafıza sunucu adı var; tur başlatılmadı"
+            );
+            let add_help = probe_cli(&program, &req.cwd, &["mcp".into(), "add".into(), "--help".into()])
+                .unwrap_or_default();
+            if crate::memory::tools::codex_supports_memory_server(&add_help) {
+                for value in crate::memory::tools::codex_overrides(&ultron) {
+                    cmd.args(["-c", &value]);
+                }
+            }
+        }
         #[cfg(windows)]
         {
             let mut args = vec!["sandbox".into()];

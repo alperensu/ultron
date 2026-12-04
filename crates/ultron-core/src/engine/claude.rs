@@ -26,15 +26,25 @@ use crate::Paths;
 /// komut yolu bulunmadığından olayın Ultron'a ait olduğu yalnız bu ön ekle anlaşılır.
 pub const HOOK_REASON_PREFIX: &str = "[Ultron] ";
 
-/// Kullanıcı argümanlarıyla değiştirilemeyen, güvenlik kararını etkileyen bayraklar.
-const FORBIDDEN_EXTRA_ARGS: [&str; 6] = [
-    "--settings",
-    "--setting-sources",
-    "--bare",
-    "--permission-mode",
-    "--dangerously-skip-permissions",
-    "--allow-dangerously-skip-permissions",
-];
+/// Claude ek argümanları için SIKI izin listesi: yalnız `--verbose`, `--model <değer>` ve
+/// `--fallback-model <değer>` (değer `[A-Za-z0-9._:-]{1,64}`, `-` ile başlamaz). `--`, `=`'li
+/// biçimler, başka her `-` ile başlayan belirteç, sarkan değer bayrağı ve konumsal argüman reddedilir.
+pub(crate) fn validate_extra_args(args: &[String]) -> Result<()> {
+    let value_ok = |v: &str| {
+        (1..=64).contains(&v.len())
+            && !v.starts_with('-')
+            && v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    };
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--verbose" => {}
+            "--model" | "--fallback-model" if it.next().is_some_and(|v| value_ok(v)) => {}
+            _ => bail!("Claude ek argümanı güvenli seçenek listesinde değil"),
+        }
+    }
+    Ok(())
+}
 
 /// Hook'un araç politikasını öğrenmesi için alt sürece verilen ortam değişkeni değeri.
 pub fn tool_policy_env(policy: ToolPolicy) -> &'static str {
@@ -148,6 +158,11 @@ pub struct ClaudeEngine {
     /// `tool_use` kimliği → araç adı. `tool_result` bloğu adı taşımaz; sonuç olayı çağrıyla
     /// aynı araç adıyla eşleşsin diye kimlik burada çözülür.
     pending_tools: Mutex<HashMap<String, String>>,
+    /// Ultron hafıza aracını sunan `ultron` ikilisi (mutlak yol). `None` ise yanındaki
+    /// `ultron.exe` çözülür; bulunamazsa hiçbir MCP sunucusu bildirilmez.
+    /// `None`: varsayılan çözümleme; `Some(None)`: açıkça verilen ama geçersiz yol (sunucu YOK);
+    /// `Some(Some(yol))`: doğrulanmış açık yol.
+    memory_tool: Option<Option<PathBuf>>,
 }
 
 impl ClaudeEngine {
@@ -156,6 +171,21 @@ impl ClaudeEngine {
             cfg,
             pending_edits: Mutex::new(HashMap::new()),
             pending_tools: Mutex::new(HashMap::new()),
+            memory_tool: None,
+        }
+    }
+
+    /// Hafıza aracı için harness ikilisini açıkça verir (`validate_memory_binary` geçmezse yok sayılır).
+    pub fn with_memory_tool(mut self, ultron: PathBuf) -> Self {
+        self.memory_tool = Some(crate::memory::tools::validate_memory_binary(&ultron).then_some(ultron));
+        self
+    }
+
+    fn memory_binary(&self) -> Option<PathBuf> {
+        match &self.memory_tool {
+            None => crate::memory::tools::default_memory_binary(),
+            // Açıkça verilen yol geçersizse varsayılana ASLA düşülmez; kullanım anında yeniden doğrulanır.
+            Some(explicit) => explicit.clone().filter(|p| crate::memory::tools::validate_memory_binary(p)),
         }
     }
 }
@@ -188,12 +218,24 @@ impl Engine for ClaudeEngine {
         if let Some(model) = &self.cfg.model {
             args.extend(["--model".into(), model.clone()]);
         }
+        // Ek argümanlar değişken uzunluklu MCP/araç bayraklarından ÖNCE gelir: bu bayrakların
+        // değer listesine katılamaz (ayrıca prepare_command güvenlik bayraklarını yasaklar).
+        // Doğrulanmamış ek argüman hiç eklenmez (fail-closed; prepare_command ayrıca reddeder).
+        if validate_extra_args(&self.cfg.extra_args).is_ok() {
+            args.extend(self.cfg.extra_args.iter().cloned());
+        }
+        // Yalnız harness hafıza sunucusu (varsa); miras/kullanıcı MCP'leri strict ile kapalı.
+        let memory_bin = self.memory_binary();
+        let mcp_config = match &memory_bin {
+            Some(bin) => crate::memory::tools::claude_mcp_config(bin),
+            None => EMPTY_MCP.to_owned(),
+        };
         args.extend([
             "--strict-mcp-config".into(),
             "--mcp-config".into(),
-            EMPTY_MCP.into(),
+            mcp_config,
         ]);
-        args.extend(self.cfg.extra_args.iter().cloned());
+        let memory_allow = memory_bin.is_some().then(|| crate::memory::tools::claude_tool_names().join(","));
         // Proje/yerel ayar dosyaları hook ekleyip araç girdisini onaydan sonra
         // değiştiremesin: yalnız kullanıcı ayarları + Ultron'un --settings dosyası.
         args.extend(["--setting-sources".into(), "user".into()]);
@@ -204,12 +246,18 @@ impl Engine for ClaudeEngine {
         args.extend(["--settings".into(), settings.to_string_lossy().into_owned()]);
         // Değişken uzunluklu bayraklar (--tools, --disallowedTools) en sona konur.
         match req.tool_policy {
-            ToolPolicy::ReadOnly => args.extend([
-                "--permission-mode".into(),
-                "plan".into(),
-                "--tools".into(),
-                "Read,Grep,Glob".into(),
-            ]),
+            ToolPolicy::ReadOnly => {
+                args.extend([
+                    "--permission-mode".into(),
+                    "plan".into(),
+                    "--tools".into(),
+                    "Read,Grep,Glob".into(),
+                ]);
+                // Salt okunur MCP araçları yalnız adıyla önceden izinli; hook yine her çağrıyı görür.
+                if let Some(allow) = &memory_allow {
+                    args.extend(["--allowedTools".into(), allow.clone()]);
+                }
+            }
             ToolPolicy::Workspace => args.extend([
                 "--permission-mode".into(),
                 "acceptEdits".into(),
@@ -217,7 +265,10 @@ impl Engine for ClaudeEngine {
                 WORKSPACE_DENY.into(),
                 // Silme için tek izinli yol; hook yine her çağrıyı denetler (restore/purge onaya düşer).
                 "--allowedTools".into(),
-                WORKSPACE_ALLOW.into(),
+                match &memory_allow {
+                    Some(allow) => format!("{WORKSPACE_ALLOW},{allow}"),
+                    None => WORKSPACE_ALLOW.to_owned(),
+                },
             ]),
             ToolPolicy::Full => {}
         }
@@ -230,13 +281,7 @@ impl Engine for ClaudeEngine {
     }
 
     fn prepare_command(&self, req: &TurnRequest, cmd: &mut tokio::process::Command) -> Result<()> {
-        if self.cfg.extra_args.iter().any(|arg| {
-            FORBIDDEN_EXTRA_ARGS
-                .iter()
-                .any(|flag| arg == flag || arg.strip_prefix(flag).is_some_and(|r| r.starts_with('=')))
-        }) {
-            bail!("Claude ek argümanları Ultron güvenlik ayarlarını değiştiremez");
-        }
+        validate_extra_args(&self.cfg.extra_args)?;
         let paths = Paths::resolve()?;
         let ultron = std::env::current_exe()
             .context("Ultron program dizini bulunamadı")?

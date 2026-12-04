@@ -13,5 +13,6 @@ pub mod search;
 pub mod secret_scan;
 pub mod vault;
 pub mod suggestions;
+pub mod tools;
 
 pub use contracts::*;

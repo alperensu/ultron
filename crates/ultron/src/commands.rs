@@ -34,6 +34,9 @@ pub enum Cmd {
         #[command(subcommand)]
         action: PolicyCmd,
     },
+    /// Motorlara dar hafıza aracını (`memory_search`, `memory_get`) sunan stdio MCP sunucusu.
+    #[command(hide = true)]
+    MemoryMcp,
     /// Mesaj gönderir ve olayları akıtarak yazdırır.
     Chat {
         /// Mevcut sohbet kimliği; yoksa yeni sohbet açılır.
@@ -739,6 +742,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         Cmd::Policy {
             action: PolicyCmd::Check,
         } => policy_check_main().await,
+        Cmd::MemoryMcp => crate::memory_mcp::run_stdio().await,
         Cmd::Service { action } => service(action),
         Cmd::Trash { args } => trash_main(args).await,
         Cmd::Chat {

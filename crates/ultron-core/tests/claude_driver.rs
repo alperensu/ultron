@@ -430,11 +430,12 @@ fn claude_rejected_write_emits_no_file_changed() {
 #[test]
 fn extra_args_are_passed_to_claude() {
     let mut c = cfg();
-    c.extra_args = vec!["--add-dir".into(), "C:/extra".into()];
+    // Ek argümanlar sıkı izin listesindedir (yalnız --verbose, --model, --fallback-model).
+    c.extra_args = vec!["--fallback-model".into(), "claude-haiku-4-5".into()];
     let eng = ClaudeEngine::new(c);
     let spec = eng.command(&request(ToolPolicy::Full, None));
-    let pos = spec.args.iter().position(|a| a == "--add-dir").expect("ek argüman yok");
-    assert_eq!(spec.args[pos + 1], "C:/extra");
+    let pos = spec.args.iter().position(|a| a == "--fallback-model").expect("ek argüman yok");
+    assert_eq!(spec.args[pos + 1], "claude-haiku-4-5");
 }
 
 #[test]
