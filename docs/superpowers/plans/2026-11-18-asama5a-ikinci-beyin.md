@@ -430,3 +430,15 @@ Eylem metni gönderilmeden önce `mask_secrets` ile maskelenir.
 4. **Kasa yeri:** Spec'e uygun olarak yapılandırılabilir `~/harness-brain/` kabul edildi (Obsidian gibi editörlerle açılabilir, kullanıcıya görünür). Otomatik Git/push yok.
 5. **Worker boyutlandırması:** Tablo "Sol high" önerir; koordinatör kotaya göre seçer. Codex haftalık kota %90'ı geçerse görevler Claude Sonnet (hassas: Task 1, 2, 3, 6, 8, 9) ve Haiku (keskin brief'li: Task 10, 11 parçaları) işçilerine gider; inceleme kapıları değişmez.
 6. **LICENSE:** `dd3a2c9` ile tamamlandı (MIT, alperensu, 2026; README rozeti ve bölüm; workspace `license = "MIT"`).
+
+## Koordinatör Kararları — Uygulama sırasında (2026-11-18 → 2026-12-04)
+- Görünürlük: Engine/Telegram yalnız visibility != private VE remote_allowed ise görür (Audience::admits). Varsayılan: sensitivity normal → shared+remote; personal/finance → private, remote kapalı. Masaüstü hepsini görür.
+- Türkçe katlama (İ/I/ı→i, ş,ğ,ü,ö,ç, birleştirici işaretler) indeks ve sorguda aynı (memory::search::fold_text).
+- memory_fts gizli/çöp/pasif satır tutabilir: her arama memory_items ile JOIN ve kitle süzgeci SQL'de, snippet/sıralama/sayımdan önce.
+- Ön madde yaml-rust2 olay ayrıştırıcısıyla; alias/anchor/tag reddi.
+- Görev 6: yama + mevcut not birleşik görünürlük denetimi zorunlu (check_visibility_pair, test); request_fingerprint çağıranı maskeli kanonik yükü (kind, hedef id, expected_revision) verir — testle sabitle; vault update_note(expected_revision, expected_hash) kullanır; makbuz turn_receipt_from_db(db, chat_id, end_seq) ile kurulur.
+- Görev 8 (daemon entegrasyonu) yapılacaklar: start_memory_worker()/shutdown().await bağla; select_summarizer'a Auto + agy yok + Claude var → ClaudeSummarizer::haiku; summary_engine/summary_fallback/summary_status IPC/masaüstüne; Request::validate_memory her memory isteğinde çağrılmalı; prune_resolved gölge puanı olan çözülmüş onayları ≥30 gün tutar; [approvals] shadow_ollaya_path opsiyonel config; Ask kaydından sonra ShadowScorer arka planda (tokio::spawn), ApprovalShadowScored olayı; memory_prune_jobs bağla; server.rs memory kolu gerçek MemoryApplication ile; desktop bridge.rs admin matches! listesine memory istekleri; CLI `ultron approvals shadow-report`.
+- Görev 10: Telegram yalnız yeni-not ekleyen öneriyi onaylayabilir; /hafiza yalnız remote_allowed; memory_get/resolve_suggestion Audience parametreli (Engine red).
+- Görev 11: karantina/çakışma listesi için ayrı sorgu (memory_search yalnız indexed döndürür); remote_allowed:true + visibility yok → net Türkçe uyarı göster.
+- Kalan riskler: Job Object yok (Ollaya torun süreçleri), planted-exe sabitleme yok, FTS rowid VACUUM (rebuild olmadan VACUUM yapma), TOCTOU pencereleri, 8.3 adlar, karantina delta hash oracle.
+- Release daemon'u Görev 8'den önce yeniden derleme (özetler kapalı kalır).
