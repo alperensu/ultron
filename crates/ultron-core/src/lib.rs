@@ -19,6 +19,7 @@ pub mod quota;
 pub mod routing;
 pub mod session;
 pub mod summarizer;
+pub mod text_guard;
 pub mod trash;
 pub mod turn_grant;
 pub mod workstate;

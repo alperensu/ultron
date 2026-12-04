@@ -33,6 +33,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
+#[cfg(any(test, feature = "test-hooks"))]
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -140,6 +141,7 @@ pub enum FaultPoint {
     AfterRename,
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 /// Enjeksiyon kararı: `Crash` süreç ölümünü taklit eder (temizlik yok); `Io` sıradan bir hata
 /// (disk dolu, izin) taklit eder ve temp dosya temizlenir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +151,7 @@ pub enum FaultAction {
     Io(io::ErrorKind),
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
 pub type FaultHook = Arc<dyn Fn(FaultPoint) -> FaultAction + Send + Sync>;
 
 // ---------------------------------------------------------------------------------------------
@@ -358,6 +361,7 @@ pub struct DirEntryInfo {
 
 pub struct Vault {
     root: PathBuf,
+    #[cfg(any(test, feature = "test-hooks"))]
     hook: Option<FaultHook>,
 }
 
@@ -367,8 +371,9 @@ impl fmt::Debug for Vault {
     }
 }
 
+/// Kullanıcı girdisini depolama için maskeler (Markdown/Unicode sır biçimlerine dayanıklı).
 fn mask(s: &str) -> String {
-    crate::import::mask_secrets(s).0
+    crate::text_guard::mask_for_storage(s).0
 }
 
 /// Maskelemenin içeriği değiştirip değiştirmediğini izler.
@@ -421,7 +426,7 @@ fn is_our_temp_name(name: &str) -> bool {
     !stem.is_empty() && op.len() == 12 && op.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn type_dir(t: MemoryType) -> &'static str {
+pub fn type_dir(t: MemoryType) -> &'static str {
     match t {
         MemoryType::User | MemoryType::Rule => "me",
         MemoryType::Project | MemoryType::Decision => "projects",
@@ -464,7 +469,11 @@ impl Vault {
             return Err(VaultError::InvalidRoot("sürücü kökü"));
         }
         Self::check_overlap(&canon, runtime)?;
-        Ok(Vault { root: canon, hook: None })
+        Ok(Vault {
+            root: canon,
+            #[cfg(any(test, feature = "test-hooks"))]
+            hook: None,
+        })
     }
 
     fn check_overlap(canon: &Path, runtime: &Paths) -> VaultResult<()> {
@@ -488,7 +497,8 @@ impl Vault {
         Ok(())
     }
 
-    /// Hata enjeksiyonu (testler). Üretimde kullanılmaz.
+    /// Hata enjeksiyonu (yalnız testler; `test-hooks` özelliği üretimde açılmaz).
+    #[cfg(any(test, feature = "test-hooks"))]
     pub fn with_fault_hook(mut self, hook: FaultHook) -> Vault {
         self.hook = Some(hook);
         self
@@ -498,6 +508,12 @@ impl Vault {
         &self.root
     }
 
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    fn fault(&self, _point: FaultPoint) -> VaultResult<()> {
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
     fn fault(&self, point: FaultPoint) -> VaultResult<()> {
         match self.hook.as_ref().map(|h| h(point)).unwrap_or(FaultAction::Proceed) {
             FaultAction::Proceed => Ok(()),
@@ -834,7 +850,7 @@ impl Vault {
     ) -> VaultResult<CommitOutcome> {
         patch.validate()?;
         let (current, text) = self.read_note_raw(locator)?;
-        if mask(&text) != text {
+        if crate::text_guard::has_secret(&text) || super::secret_scan::front_has_unmasked_secret(&current.front, &current.body) {
             return Err(VaultError::Contract(ContractError::InvalidText));
         }
         if &current.content_hash != expected_hash || current.front.revision != expected_revision {
@@ -901,7 +917,8 @@ impl Vault {
         {
             return Ok(None);
         }
-        if mask(&text) != text {
+        // Ham metin VE çözümlenmiş alanlar (YAML kaçışlı sırlar) anlık görüntüden önce denetlenir.
+        if crate::text_guard::has_secret(&text) || super::secret_scan::front_has_unmasked_secret(&read.front, &read.body) {
             return Err(VaultError::Contract(ContractError::InvalidText));
         }
         let hash = read.content_hash.clone();
@@ -963,8 +980,8 @@ impl Vault {
                 (SourceRef::File { locator: snap_locator.clone(), content_hash: hash }, Some((snap_locator, masked)))
             }
         };
-        mk.s(&spec.excerpt);
-        let receipt = Receipt::new(source, &spec.excerpt, now, spec.claim_status)?;
+        let masked_excerpt = mk.s(&spec.excerpt);
+        let receipt = Receipt::new(source, &masked_excerpt, now, spec.claim_status)?;
         let receipt_hash = receipt.hash()?;
         let receipt_bytes = receipt.canonical_json()?;
         if !front.receipts.contains(&receipt_hash) {
@@ -975,11 +992,11 @@ impl Vault {
             let excess = front.receipts.len() - MAX_RECEIPTS_PER_ITEM;
             front.receipts.drain(..excess);
         }
-        front.updated_at = now.max(front.created_at);
+        front.updated_at = now.max(front.updated_at).max(front.created_at);
         let rendered = render_note(&front, &body)?;
         // Son güvence: alanlar tek tek maskelense de birleşik metin (ör. `anahtar: değer`)
         // sır deseni oluşturabilir; diske hiçbir şey yazmadan reddedilir.
-        if mask(&rendered) != rendered {
+        if crate::text_guard::has_secret(&rendered) || super::secret_scan::front_has_unmasked_secret(&front, &body) {
             return Err(VaultError::Contract(ContractError::InvalidText));
         }
         let note_bytes = rendered.into_bytes();
@@ -994,6 +1011,10 @@ impl Vault {
         if let ReceiptSource::Existing(SourceRef::File { locator: l, content_hash: h }) = &spec.source {
             let (b, _) = self.read_checked(l, MAX_CAPTURE_TEXT_BYTES as u64 * 2)?;
             if &Sha256Hash::of(&b) != h {
+                return Err(VaultError::Tampered);
+            }
+            // Maskelenmemiş sır içeren kaynak görüntüsüne makbuz bağlanmaz.
+            if std::str::from_utf8(&b).map_or(true, crate::text_guard::has_secret) {
                 return Err(VaultError::Tampered);
             }
         }

@@ -263,7 +263,7 @@ fn classify(
             (hash.clone(), bad(code_of(e), false))
         }
         Ok((front, body)) => {
-            if crate::import::mask_secrets(text).0 != text {
+            if crate::text_guard::has_secret(text) || super::secret_scan::front_has_unmasked_secret(&front, &body) {
                 return (hash.clone(), bad(SafeCode::SecretDetected, true));
             }
             let receipt_issues = vault.verify_receipts_cached(&front, cache);

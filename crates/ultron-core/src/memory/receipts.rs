@@ -31,7 +31,12 @@ impl Vault {
     /// Makbuzu okur; baytlar kanonik değilse ya da hash uyuşmuyorsa `Tampered`.
     pub fn read_receipt(&self, hash: &Sha256Hash) -> VaultResult<Receipt> {
         let (bytes, _) = self.read_checked(&Receipt::relative_path(hash), MAX_RECEIPT_FILE)?;
-        Receipt::from_canonical_json(&bytes, hash).map_err(|_| VaultError::Tampered)
+        let receipt = Receipt::from_canonical_json(&bytes, hash).map_err(|_| VaultError::Tampered)?;
+        // Diskte önceden bulunan/dışarıdan üretilmiş makbuzun serbest metin kaynağı da taranır.
+        if super::secret_scan::source_has_unmasked_secret(&receipt.source) {
+            return Err(VaultError::Tampered);
+        }
+        Ok(receipt)
     }
 
     /// Kaynak görüntüsünü okur ve hash'ini doğrular (gerçekten okunabilir olmalı).
@@ -43,7 +48,12 @@ impl Vault {
         if &Sha256Hash::of(&bytes) != expected {
             return Err(VaultError::Tampered);
         }
-        String::from_utf8(bytes).map_err(|_| VaultError::NotUtf8)
+        let text = String::from_utf8(bytes).map_err(|_| VaultError::NotUtf8)?;
+        // Yazılan anlık görüntüler maskelidir; maskelenmemiş sır içeren dosya kanıt sayılmaz.
+        if crate::text_guard::has_secret(&text) {
+            return Err(VaultError::Tampered);
+        }
+        Ok(text)
     }
 
     /// Notun makbuz zincirini denetler; sorun yoksa boş döner. İçerik taşımaz.

@@ -115,8 +115,13 @@ pub type ContractResult<T> = Result<T, ContractError>;
 // Doğrulama yardımcıları
 // ---------------------------------------------------------------------------------------------
 
+/// Unicode noncharacter: U+FDD0-FDEF ve her düzlemin U+xFFFE/xFFFF kodları.
+fn is_noncharacter(c: char) -> bool {
+    matches!(c as u32, 0xFDD0..=0xFDEF) || (c as u32 & 0xFFFE) == 0xFFFE
+}
+
 fn is_line_break_like(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}')
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}') || is_noncharacter(c)
 }
 
 /// Tek satırlık metin: kontrol karakteri yok, en çok `max_chars` karakter.
@@ -139,7 +144,7 @@ pub fn check_text(s: &str, max_bytes: usize, allow_empty: bool) -> ContractResul
     if !allow_empty && s.trim().is_empty() {
         return Err(ContractError::InvalidText);
     }
-    if s.chars().any(|c| (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || matches!(c, '\u{feff}' | '\u{fffe}' | '\u{ffff}')) {
+    if s.chars().any(|c| (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || c == '\u{feff}' || is_noncharacter(c)) {
         return Err(ContractError::InvalidText);
     }
     Ok(())
@@ -606,8 +611,17 @@ impl Receipt {
         captured_at: DateTime<Utc>,
         claim_status: ClaimStatus,
     ) -> ContractResult<Self> {
-        let masked = crate::import::mask_secrets(excerpt).0;
+        // Maskele (tam metinde, Markdown/Unicode sır biçimlerine dayanıklı), SONRA kısalt.
+        let masked = crate::text_guard::mask_for_storage(excerpt).0;
         let bounded: String = masked.chars().take(MAX_RECEIPT_EXCERPT_CHARS).collect();
+        let source = match source {
+            SourceRef::Import { importer, source_hash, record_key } => SourceRef::Import {
+                importer,
+                source_hash,
+                record_key: crate::text_guard::mask_for_storage(&record_key).0,
+            },
+            other => other,
+        };
         let receipt = Receipt { version: RECEIPT_VERSION, source, excerpt: bounded, captured_at, claim_status };
         receipt.validate()?;
         Ok(receipt)
@@ -623,7 +637,12 @@ impl Receipt {
             return Err(ContractError::TooLarge);
         }
         // Yazılmış makbuz maskelenmiş olmalı; kalan sır deseni varsa reddedilir.
-        if crate::import::mask_secrets(&self.excerpt).0 != self.excerpt {
+        if crate::text_guard::has_secret(&self.excerpt) {
+            return Err(ContractError::InvalidText);
+        }
+        if let SourceRef::Import { record_key, .. } = &self.source
+            && crate::text_guard::has_secret(record_key)
+        {
             return Err(ContractError::InvalidText);
         }
         Ok(())
@@ -779,6 +798,9 @@ fn check_value_limits(value: &Value, depth: usize, nodes: &mut usize) -> Contrac
             if s.len() > MAX_FRONT_MATTER_SCALAR_BYTES {
                 return Err(ContractError::TooLarge);
             }
+            if s.chars().any(is_noncharacter) {
+                return Err(ContractError::InvalidText);
+            }
         }
         Value::Array(items) => {
             for item in items {
@@ -801,7 +823,7 @@ pub fn parse_front_matter(yaml: &str) -> ContractResult<FrontMatter> {
     if yaml.len() > MAX_FRONT_MATTER_BYTES {
         return Err(ContractError::TooLarge);
     }
-    if yaml.chars().any(|c| (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || matches!(c, '\u{feff}' | '\u{fffe}' | '\u{ffff}' | '\u{2028}' | '\u{2029}')) {
+    if yaml.chars().any(|c| (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || matches!(c, '\u{feff}' | '\u{2028}' | '\u{2029}') || is_noncharacter(c)) {
         return Err(ContractError::InvalidText);
     }
     // libyaml `\r`, NEL, LS ve PS'yi de satır sonu sayar; tarayıcı yalnız `\n`'yi tanır. Bu
@@ -1172,7 +1194,7 @@ impl SuggestionCandidate {
         }
         // Aday maskelenmiş olmalı; kalan sır deseni varsa reddedilir.
         for text in [&self.title, &self.summary, &self.body] {
-            if crate::import::mask_secrets(text).0 != *text {
+            if crate::text_guard::has_secret(text) {
                 return Err(ContractError::InvalidText);
             }
         }

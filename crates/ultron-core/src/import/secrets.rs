@@ -21,7 +21,10 @@ fn rules() -> &'static [Rule] {
                 r#"(?im)\b(?:proxy-)?authorization\s*[\"']?\s*[:=][^\r\n]*"#,
                 MASK,
             ),
-            (r#"(?i)\bbearer[ \t]+[^\r\n]*"#, MASK),
+            (
+                r#"(?i)\bbearer(?:[ \t]*[:=][ \t]*|[ \t]+)[^\r\n]*"#,
+                MASK,
+            ),
             // PEM özel anahtar bloğu (bitişi yoksa metnin sonuna kadar).
             (
                 r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
@@ -114,7 +117,7 @@ fn mask_named_values(s: &str) -> (String, usize) {
     static KEY: OnceLock<Regex> = OnceLock::new();
     let key = KEY.get_or_init(|| {
         Regex::new(
-            r#"(?im)(^|[^a-z0-9_])((?:"[a-z0-9_-]*(?:password|passwd|token|secret|api[-_]?key)"|'[a-z0-9_-]*(?:password|passwd|token|secret|api[-_]?key)'|[a-z0-9_-]*(?:password|passwd|token|secret|api[-_]?key))[ \t]*[:=][ \t]*|(?:--?|/)[a-z0-9_-]*(?:password|passwd|token|secret|api[-_]?key)[ \t]+)"#,
+            r#"(?im)(^|[^a-z0-9_])((?:"[a-z0-9_-]*(?:password|passwd|token|secret|api[-_]?key)"|'[a-z0-9_-]*(?:password|passwd|token|secret|api[-_]?key)'|[a-z0-9_-]*(?:password|passwd|token|secret|api[-_]?key)_*)[ \t]*[:=][ \t]*(?:_+[ \t]+)?|(?:--?|/)[a-z0-9_-]*(?:password|passwd|token|secret|api[-_]?key)[ \t]+)"#,
         ).expect("sabit anahtar deseni geçerli")
     });
     let mut out = String::with_capacity(s.len());

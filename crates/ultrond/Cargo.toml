@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-test-hooks = []
+test-hooks = ["ultron-core/test-hooks"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -28,6 +28,7 @@ zeroize = "=1.9.1"
 windows-sys = { workspace = true }
 
 [dev-dependencies]
+ultron-core = { path = "../ultron-core", features = ["test-hooks"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 

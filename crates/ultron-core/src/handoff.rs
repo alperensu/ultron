@@ -25,6 +25,8 @@ const SUMMARY_CLIP_CHARS: usize = 200;
 pub struct HandoffPack {
     pub text: String,
     pub truncated: bool,
+    /// Hafıza bloğu pakete gerçekten girdi mi.
+    pub memory_included: bool,
     /// Bölüm adı ve paketteki karakter sayısı, paketteki sırayla.
     pub sections: Vec<(String, usize)>,
 }
@@ -62,6 +64,33 @@ pub fn build_handoff_before(
     external: Option<&str>,
     cwd: Option<&Path>,
 ) -> Result<HandoffPack> {
+    build_handoff_with_memory(
+        db,
+        chat_id,
+        before_seq,
+        budget_chars,
+        recent_verbatim,
+        external,
+        cwd,
+        None,
+    )
+}
+
+/// [`build_handoff_before`] artı isteğe bağlı hafıza bölümü (`memory`). Çağıran bağlamı YENİ
+/// motorun kitlesiyle hesaplamış olmalıdır (yerel -> uzak devirde private öğeler düşer).
+/// Bütçe aşılırsa hafıza ilk kırpılan bölümdür; talimatlar, çalışma durumu ve son iki mesaj
+/// hafıza için asla kırpılmaz.
+#[allow(clippy::too_many_arguments)]
+pub fn build_handoff_with_memory(
+    db: &Db,
+    chat_id: &str,
+    before_seq: Option<i64>,
+    budget_chars: usize,
+    recent_verbatim: usize,
+    external: Option<&str>,
+    cwd: Option<&Path>,
+    memory: Option<&crate::memory::retrieval::EngineMemoryContext>,
+) -> Result<HandoffPack> {
     let state: WorkState = match db.get_work_state(chat_id)? {
         Some(value) => serde_json::from_value(value)?,
         None => WorkState::default(),
@@ -87,6 +116,7 @@ pub fn build_handoff_before(
             .map(str::trim)
             .filter(|e| !e.is_empty())
             .map(|e| format!("[SON OTURUMDAN BERİ DEĞİŞENLER]\n{e}\n\n")),
+        memory: memory.and_then(|m| m.render()).map(|b| format!("{b}\n\n")),
         summary: render_summary(older),
         cuttable: cuttable.iter().map(message_line).collect(),
         protected: protected.iter().map(message_line).collect(),
@@ -96,11 +126,17 @@ pub fn build_handoff_before(
         ),
     };
 
+    // Hafıza istendi ama bütçe dışı olduğu için hiç render edilemediyse kırpıldı sayılır.
+    let mut cut_memory = memory.is_some_and(|m| !m.items.is_empty()) && parts.memory.is_none();
+    // Hafıza bağlamı kendi bütçesinde kırpıldıysa paket de kırpılmış sayılır.
+    let memory_clipped = memory.is_some_and(|m| m.truncated) && parts.memory.is_some();
     let mut cut_summary = false;
     let mut cut_messages = 0usize;
-    let mut assembled = assemble(&parts, cut_summary, cut_messages);
+    let mut assembled = assemble(&parts, cut_memory, cut_summary, cut_messages);
     while assembled.text.chars().count() > budget_chars {
-        if !cut_summary && !parts.summary.is_empty() {
+        if !cut_memory && parts.memory.is_some() {
+            cut_memory = true;
+        } else if !cut_summary && !parts.summary.is_empty() {
             cut_summary = true;
         } else if cut_messages < parts.cuttable.len() {
             cut_messages += 1;
@@ -108,11 +144,12 @@ pub fn build_handoff_before(
             // Kırpılabilecek her şey gitti; zorunlu bölümler bütçeyi aşıyorsa olduğu gibi döner.
             break;
         }
-        assembled = assemble(&parts, cut_summary, cut_messages);
+        assembled = assemble(&parts, cut_memory, cut_summary, cut_messages);
     }
 
     Ok(HandoffPack {
-        truncated: cut_summary || cut_messages > 0,
+        memory_included: parts.memory.is_some() && !cut_memory,
+        truncated: cut_memory || memory_clipped || cut_summary || cut_messages > 0,
         text: assembled.text,
         sections: assembled.sections,
     })
@@ -156,6 +193,7 @@ struct Parts {
     instructions: Option<String>,
     state: String,
     external: Option<String>,
+    memory: Option<String>,
     summary: String,
     cuttable: Vec<String>,
     protected: Vec<String>,
@@ -169,7 +207,7 @@ struct Assembled {
 
 /// Verilen kırpma kararlarıyla paketi birleştirir. `cut_messages` en eski kırpılabilir
 /// mesajlardan başlayarak atılır.
-fn assemble(parts: &Parts, cut_summary: bool, cut_messages: usize) -> Assembled {
+fn assemble(parts: &Parts, cut_memory: bool, cut_summary: bool, cut_messages: usize) -> Assembled {
     let removed_summary = if cut_summary {
         parts.summary.chars().count()
     } else {
@@ -179,7 +217,11 @@ fn assemble(parts: &Parts, cut_summary: bool, cut_messages: usize) -> Assembled 
         .iter()
         .map(|line| line.chars().count())
         .sum();
-    let removed = removed_summary + removed_messages;
+    let removed_memory = match (&parts.memory, cut_memory) {
+        (Some(m), true) => m.chars().count(),
+        _ => 0,
+    };
+    let removed = removed_summary + removed_messages + removed_memory;
 
     let mut blocks: Vec<(&'static str, String)> = vec![
         ("header", parts.header.clone()),
@@ -190,6 +232,9 @@ fn assemble(parts: &Parts, cut_summary: bool, cut_messages: usize) -> Assembled 
     blocks.push(("work_state", parts.state.clone()));
     if let Some(external) = &parts.external {
         blocks.push(("external_changes", external.clone()));
+    }
+    if let (Some(memory), false) = (&parts.memory, cut_memory) {
+        blocks.push(("memory", memory.clone()));
     }
     if !cut_summary && !parts.summary.is_empty() {
         blocks.push(("older_summary", parts.summary.clone()));

@@ -2,6 +2,7 @@ mod migrations;
 pub mod approval_shadow;
 pub mod approvals;
 pub mod memory;
+pub mod memory_read;
 pub mod quota_wait;
 pub mod telegram;
 

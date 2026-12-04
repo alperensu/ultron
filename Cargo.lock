@@ -4353,6 +4353,7 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
+ "ultron-core",
  "uuid",
  "windows-sys 0.59.0",
  "yaml-rust2",

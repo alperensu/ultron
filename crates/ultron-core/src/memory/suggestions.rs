@@ -12,7 +12,7 @@ use chrono::Utc;
 
 use crate::db::memory::SuggestionInsert;
 use crate::db::{Db, RECENT_EVENTS_WINDOW, StoredEvent};
-use crate::import::mask_secrets;
+use crate::text_guard::mask_for_storage;
 use crate::memory::{
     ClaimStatus, MAX_CANDIDATE_BODY_BYTES, MAX_RECEIPT_EXCERPT_CHARS, MAX_SUMMARY_CHARS,
     MAX_TAG_CHARS, MAX_TAGS, MAX_TITLE_CHARS, MemoryId, MemorySuggestion, MemoryType, Receipt,
@@ -105,7 +105,9 @@ fn one_line(text: &str) -> String {
 
 /// Maskelemeden önce makul üst sınıra kırpar (regex maliyeti), Cc+Cf karakterlerini atar.
 fn prep(text: &str, scan_chars: usize, keep_newlines: bool) -> String {
-    let cropped: String = text.chars().take(scan_chars).collect();
+    // Maskeleme TAM metinde yapılır (kısaltma maskeden SONRA); yalnız 1 MiB üst sınır vardır.
+    let _ = scan_chars;
+    let cropped: String = text.chars().take(1 << 20).collect();
     crate::workstate::strip_unsafe_chars(&cropped, keep_newlines)
 }
 
@@ -138,9 +140,9 @@ fn build_candidate(raw: &RawCandidate, citable: &BTreeSet<i64>, range: (i64, i64
     else {
         return Verdict::Invalid;
     };
-    let title = clip_chars(&one_line(&mask_secrets(&prep(raw.title.as_deref().unwrap_or(""), MAX_TITLE_CHARS * 8, false)).0), MAX_TITLE_CHARS);
+    let title = clip_chars(&one_line(&mask_for_storage(&prep(raw.title.as_deref().unwrap_or(""), MAX_TITLE_CHARS * 8, false)).0), MAX_TITLE_CHARS);
     let body = clip_bytes(
-        mask_secrets(&prep(raw.body.as_deref().unwrap_or(""), MAX_CANDIDATE_BODY_BYTES * 2, true)).0.trim(),
+        mask_for_storage(&prep(raw.body.as_deref().unwrap_or(""), MAX_CANDIDATE_BODY_BYTES * 2, true)).0.trim(),
         MAX_CANDIDATE_BODY_BYTES,
     );
     if title.is_empty() || body.is_empty() {
@@ -148,12 +150,12 @@ fn build_candidate(raw: &RawCandidate, citable: &BTreeSet<i64>, range: (i64, i64
     }
     let summary_src = raw.summary.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&body);
     let summary = clip_chars(
-        &one_line(&mask_secrets(&prep(summary_src, MAX_SUMMARY_CHARS * 8, false)).0),
+        &one_line(&mask_for_storage(&prep(summary_src, MAX_SUMMARY_CHARS * 8, false)).0),
         MAX_SUMMARY_CHARS,
     );
     let mut tags: Vec<String> = Vec::new();
     for tag in raw.tags.iter().flatten().take(MAX_TAGS) {
-        let tag = clip_chars(&one_line(&mask_secrets(&prep(tag, MAX_TAG_CHARS * 8, false)).0), MAX_TAG_CHARS).to_lowercase();
+        let tag = clip_chars(&one_line(&mask_for_storage(&prep(tag, MAX_TAG_CHARS * 8, false)).0), MAX_TAG_CHARS).to_lowercase();
         if !tag.is_empty() && !tags.contains(&tag) {
             tags.push(tag);
         }

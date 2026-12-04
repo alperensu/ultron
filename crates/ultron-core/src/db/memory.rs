@@ -11,7 +11,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use super::{Db, parse_ts};
-use crate::memory::search::{fold_text, fts_query};
+use crate::memory::search::{fold_text, fts_query, fts_query_any};
 use crate::memory::{
     Audience, ClaimStatus, ContractError, ContractResult, DecisionSource, DEFAULT_PAGE_LIMIT,
     IndexState, MAX_BODY_BYTES, MAX_DETAIL_RECEIPTS, MAX_ID_TOKEN_CHARS, MAX_PAGE_LIMIT,
@@ -423,6 +423,30 @@ impl Db {
         limit: Option<u32>,
         cursor: Option<&str>,
     ) -> Result<MemoryPage<MemorySearchHit>> {
+        self.search_impl(query, audience, project, limit, cursor, false)
+    }
+
+    /// [`Db::memory_search`] ile aynı süzgeç/sıralama; sözcükler AND yerine OR ile birleşir
+    /// (doğal dil sorguları için). Sayfalama yoktur.
+    pub fn memory_search_any(
+        &self,
+        query: &str,
+        audience: Audience,
+        project: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<MemoryPage<MemorySearchHit>> {
+        self.search_impl(query, audience, project, limit, None, true)
+    }
+
+    fn search_impl(
+        &self,
+        query: &str,
+        audience: Audience,
+        project: Option<&str>,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+        any: bool,
+    ) -> Result<MemoryPage<MemorySearchHit>> {
         // Boş/yalnız boşluklu sorgu hata değildir: boş sayfa döner.
         if !query.trim().is_empty() {
             validate_query(query)?;
@@ -431,7 +455,7 @@ impl Db {
             validate_cursor(c)?;
         }
         let limit = clamp_limit(limit) as usize;
-        let Some(expr) = fts_query(query) else {
+        let Some(expr) = (if any { fts_query_any(query) } else { fts_query(query) }) else {
             return Ok(MemoryPage { items: Vec::new(), next_cursor: None });
         };
         let binding = cursor_binding(query, audience, project);
@@ -539,22 +563,62 @@ impl Db {
     }
 
     /// Kimliğe göre ayrıntı. Kitle göremiyorsa veya kayıt gizliyse `None` döner (varlık sızmaz).
+    /// Projeli öğeler için [`Db::memory_get_scoped`] kullanılmalıdır (Engine/Telegram projesiz
+    /// çağrıda projeli öğeyi göremez).
     pub fn memory_get(&self, id: &MemoryId, audience: Audience) -> Result<Option<MemoryItemDetail>> {
-        let conn = self.conn()?;
+        self.memory_get_scoped(id, audience, None)
+    }
+
+    /// [`Db::memory_get`] artı proje kapsamı. Öğe ve makbuzları tek okuma transaction'ında
+    /// okunur (arada revizyon/görünürlük değişse bile tutarlı anlık görüntü).
+    pub fn memory_get_scoped(
+        &self,
+        id: &MemoryId,
+        audience: Audience,
+        project: Option<&str>,
+    ) -> Result<Option<MemoryItemDetail>> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
         let sql = format!(
             "SELECT {ITEM_COLS} FROM memory_items i
              WHERE i.id = ?1 AND i.index_state = 'indexed' AND i.trashed_at IS NULL AND {aud}",
             aud = audience_sql(audience, "?2"),
         );
-        let row = conn
-            .query_row(&sql, params![id.as_str(), Option::<&str>::None], ItemRow::from_row)
+        let row = tx
+            .query_row(&sql, params![id.as_str(), project], ItemRow::from_row)
             .optional()?;
         let Some(row) = row else {
             return Ok(None);
         };
         let (item, body) = row_to_view(row)?;
-        let receipts = receipts_for(&conn, id.as_str(), item.revision)?;
+        let receipts = receipts_for(&tx, id.as_str(), item.revision)?;
+        tx.commit()?;
         Ok(Some(MemoryItemDetail { item, body, receipts }))
+    }
+
+    /// Projenin çekirdek (`project` türlü) kartları; kitle ve proje süzgeci SQL'dedir.
+    pub fn memory_project_cards(
+        &self,
+        audience: Audience,
+        project: &str,
+        limit: u32,
+    ) -> Result<Vec<MemoryItemView>> {
+        let sql = format!(
+            "SELECT {ITEM_COLS} FROM memory_items i
+             WHERE i.memory_type = ?3 AND i.project = ?1 AND i.index_state = 'indexed'
+               AND i.trashed_at IS NULL AND {aud}
+             ORDER BY i.updated_at DESC, i.id ASC LIMIT ?2",
+            aud = audience_sql(audience, "?1"),
+        );
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(
+                params![project, limit.clamp(1, MAX_PAGE_LIMIT) as i64, to_wire(&MemoryType::Project)?],
+                ItemRow::from_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(|r| row_to_view(r).map(|(v, _)| v)).collect()
     }
 
     /// Artan cursor sırasıyla değişimler. `cursor` son görülen değişimin kimliğidir (0 = baştan).

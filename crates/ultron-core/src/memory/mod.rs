@@ -8,7 +8,9 @@ pub mod background;
 pub mod contracts;
 pub mod receipts;
 pub mod reconcile;
+pub mod retrieval;
 pub mod search;
+pub mod secret_scan;
 pub mod vault;
 pub mod suggestions;
 

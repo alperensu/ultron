@@ -88,36 +88,61 @@ pub fn compose_with_note_budget(
     }
 }
 
-/// Maskeler, denetim karakterlerini atar, başlık/çit dizilerini etkisizleştirir ve kısaltır.
+/// Not metni de hafıza ile aynı allowlist hattından geçer (bkz. [`crate::text_guard`]).
 fn sanitize_note(note: &str) -> String {
-    let (masked, _) = crate::import::mask_secrets(note);
-    let cleaned = masked
-        .replace("```", "\'\'\'")
-        .replace("<<<", "‹‹‹")
-        .replace(">>>", "›››")
-        .replace("[ULTRON", "(ULTRON")
-        .replace("[/ULTRON", "(/ULTRON");
-    let lines: Vec<String> = cleaned
-        .lines()
-        .map(|line| {
-            let line: String = line
-                .chars()
-                .filter(|c| !c.is_control() || *c == '\t')
-                .collect();
-            let t = line.trim_start();
-            if t.starts_with('#') {
-                format!("» {}", t.trim_start_matches('#').trim_start())
-            } else {
-                line
-            }
-        })
-        .collect();
-    lines
-        .join("\n")
-        .chars()
-        .take(crate::import::notes::NOTE_PROMPT_CHARS)
-        .collect()
+    crate::text_guard::sanitize_untrusted(note, crate::import::notes::NOTE_PROMPT_CHARS).0
 }
+
+/// Hafıza bloğu eklenmiş talimat metni.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposedPrompt {
+    pub text: String,
+    /// Hafıza bloğu metne gerçekten girdi mi (kayıt defteri yalnız bu durumda işlenmeli).
+    pub memory_included: bool,
+    /// Hafıza kırpıldı veya yer olmadığı için atıldı.
+    pub memory_truncated: bool,
+}
+
+/// [`compose_with_note_budget`] artı güvenilmeyen-veri çitli hafıza bloğu (en sonda).
+/// Sistem/politika/proje talimatları ve not hafıza için asla kırpılmaz; hafızaya yer yoksa
+/// blok atılır ve `memory_truncated` olur. Yalnız uzak-güvenli (Engine/Telegram) bağlam alınır.
+pub fn compose_with_memory(
+    role: Role,
+    mode: WorkMode,
+    project_files: &[PathBuf],
+    note: Option<&str>,
+    memory: Option<&crate::memory::retrieval::EngineMemoryContext>,
+    fits: &dyn Fn(&str) -> bool,
+) -> ComposedPrompt {
+    let base = compose_with_note_budget(role, mode, project_files, note, fits);
+    append_memory(base, memory, fits)
+}
+
+/// Hazır bir talimat metnine hafıza bloğu ekler (bkz. [`compose_with_memory`]).
+pub fn append_memory(
+    base: String,
+    memory: Option<&crate::memory::retrieval::EngineMemoryContext>,
+    fits: &dyn Fn(&str) -> bool,
+) -> ComposedPrompt {
+    let Some(ctx) = memory else {
+        return ComposedPrompt { text: base, memory_included: false, memory_truncated: false };
+    };
+    let Some(block) = ctx.render() else {
+        return ComposedPrompt {
+            text: base,
+            memory_included: false,
+            memory_truncated: ctx.truncated || !ctx.items.is_empty(),
+        };
+    };
+    let candidate = format!("{base}\n\n{block}");
+    if fits(&candidate) {
+        ComposedPrompt { text: candidate, memory_included: true, memory_truncated: ctx.truncated }
+    } else {
+        ComposedPrompt { text: base, memory_included: false, memory_truncated: true }
+    }
+}
+
+pub use crate::text_guard::sanitize_untrusted;
 
 /// Açık durum kökü ile aynı bileşim; süreç ortamını değiştirmeden kullanılabilir.
 pub fn compose_from_home(

@@ -29,7 +29,12 @@ yaml-rust2 = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
 
+[features]
+# Yalnız testler: kasa hata enjeksiyonu. Üretim bağımlılıklarında ASLA açılmaz.
+test-hooks = []
+
 [dev-dependencies]
+ultron-core = { path = ".", features = ["test-hooks"] }
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true }
 
