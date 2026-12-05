@@ -33,6 +33,16 @@ async fn ok_data(h: &ServerHandle, req: Request) -> Value {
     }
 }
 
+/// Proje bağı değişimi onaylayıcı ister (hafıza kapsamını belirler).
+async fn approver_ok_data(h: &ServerHandle, req: Request) -> Value {
+    let mut c = ultron_core::ipc::Client::connect(h.pipe_name(), h.approver_token()).await.unwrap();
+    c.send(&req).await.unwrap();
+    match next(&mut c).await.expect("yanıt yok") {
+        Response::Ok { data } => data,
+        other => panic!("beklenmeyen yanıt: {other:?}"),
+    }
+}
+
 async fn error_of(h: &ServerHandle, req: Request) -> String {
     let mut c = connect(h).await;
     c.send(&req).await.unwrap();
@@ -55,7 +65,13 @@ async fn chats(h: &ServerHandle, project: Option<&str>, archived: bool) -> Vec<C
 }
 
 async fn run_send(h: &ServerHandle, req: Request) {
-    let mut c = connect(h).await;
+    // Proje bağlayan Send onaylayıcı rolü ister.
+    let binds_project = matches!(&req, Request::Send { project_id: Some(_), .. });
+    let mut c = if binds_project {
+        ultron_core::ipc::Client::connect(h.pipe_name(), h.approver_token()).await.unwrap()
+    } else {
+        connect(h).await
+    };
     c.send(&req).await.unwrap();
     loop {
         match next(&mut c).await.expect("akış erken kapandı") {
@@ -106,7 +122,7 @@ async fn update_chat_rename_pin_archive() {
         .unwrap();
     let h = start_with(&paths, &unique_pipe(), &LINES).await;
 
-    let data = ok_data(
+    let data = approver_ok_data(
         &h,
         Request::UpdateChat {
             chat_id: "c1".into(),
@@ -123,7 +139,7 @@ async fn update_chat_rename_pin_archive() {
     assert_eq!(chat.project_id.as_deref(), Some("p1"));
 
     // Projeden ayırma (`Some(None)`) tel üzerinden de çalışır; alan yoksa dokunulmaz.
-    let data = ok_data(
+    let data = approver_ok_data(
         &h,
         Request::UpdateChat {
             chat_id: "c1".into(),
@@ -192,19 +208,23 @@ async fn send_with_project_binds_chat_and_cwd() {
     assert_eq!(in_project.len(), 1);
     assert_eq!(in_project[0].id, "c-proje");
 
-    let msg = error_of(
-        &h,
-        Request::Send {
-            chat_id: None,
-            cwd: bogus.to_string_lossy().into_owned(),
-            engine: None,
-            text: "x".into(),
-            policy: PolicyArg::ReadOnly,
-            elevated: false,
-            project_id: Some("yok".into()),
-        },
-    )
-    .await;
+    let bad = Request::Send {
+        chat_id: None,
+        cwd: bogus.to_string_lossy().into_owned(),
+        engine: None,
+        text: "x".into(),
+        policy: PolicyArg::ReadOnly,
+        elevated: false,
+        project_id: Some("yok".into()),
+    };
+    // Requester proje bağlayamaz; onaylayıcı için proje yoksa açık hata döner.
+    assert_eq!(error_of(&h, bad.clone()).await, "yetkisiz: onaylayıcı rolü gerekli");
+    let mut admin = ultron_core::ipc::Client::connect(h.pipe_name(), h.approver_token()).await.unwrap();
+    admin.send(&bad).await.unwrap();
+    let msg = match next(&mut admin).await.expect("yanıt yok") {
+        Response::Error { message } => message,
+        other => panic!("hata beklenirdi: {other:?}"),
+    };
     assert!(msg.contains("proje bulunamadı"), "{msg}");
     h.shutdown().await;
 }
@@ -299,6 +319,8 @@ fn variant_name(r: &Request) -> &'static str {
         Request::MemoryResolveSuggestion { .. } => "memory_resolve_suggestion",
         Request::MemoryRefresh { .. } => "memory_refresh",
         Request::ApprovalsShadowReport { .. } => "approvals_shadow_report",
+        Request::MemoryToolSearch { .. } => "memory_tool_search",
+        Request::MemoryToolGet { .. } => "memory_tool_get",
     }
 }
 
@@ -406,7 +428,7 @@ async fn every_request_variant_is_implemented_or_explicitly_not_yet_wired() {
             expected_candidate_hash: ultron_core::memory::Sha256Hash::of(b"sentetik"),
         },
         Request::MemoryRefresh { request_id: "sentetik-istek".into() },
-        Request::ApprovalsShadowReport { since_days: None },
+        Request::ApprovalsShadowReport { since_days: None, from: None, to: None },
     ];
     for req in admin {
         seen.insert(variant_name(&req));

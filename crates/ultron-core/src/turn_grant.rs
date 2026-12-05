@@ -10,6 +10,9 @@ use std::sync::{Mutex, OnceLock};
 pub struct Grant {
     pub chat_id: String,
     pub cwd: PathBuf,
+    /// Tur başında dondurulan hafıza proje kapsamı (proje ADI). `None`: projesiz (yalnız genel
+    /// notlar). Tur sırasında sohbetin projesi değişse de bu değer değişmez.
+    pub project: Option<String>,
 }
 
 #[derive(Default)]
@@ -46,8 +49,26 @@ impl Drop for TurnGrant {
     }
 }
 
-/// Sohbet için yeni tur belirteci üretir (aynı sohbetin eskisi geçersiz olur).
+/// Sohbetin projesini (adını) tur başında çözer ve dondurarak belirteç üretir. Çözümleme hatası
+/// kapsamı daraltır (projesiz), asla genişletmez.
+pub fn issue_for_chat(db: &crate::Db, chat_id: &str, cwd: &Path) -> TurnGrant {
+    let project = db
+        .get_chat(chat_id)
+        .ok()
+        .flatten()
+        .and_then(|chat| chat.project_id)
+        .and_then(|id| db.get_project(&id).ok().flatten())
+        .map(|p| p.name);
+    issue_scoped(chat_id, cwd, project)
+}
+
+/// Sohbet için yeni tur belirteci üretir (aynı sohbetin eskisi geçersiz olur). Proje kapsamı
+/// yoktur; proje kapsamı için [`issue_for_chat`] / [`issue_scoped`].
 pub fn issue(chat_id: &str, cwd: &Path) -> TurnGrant {
+    issue_scoped(chat_id, cwd, None)
+}
+
+pub fn issue_scoped(chat_id: &str, cwd: &Path, project: Option<String>) -> TurnGrant {
     let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
     if let Ok(mut reg) = registry().lock() {
         if let Some(old) = reg.by_chat.insert(chat_id.to_owned(), token.clone()) {
@@ -58,6 +79,7 @@ pub fn issue(chat_id: &str, cwd: &Path) -> TurnGrant {
             Grant {
                 chat_id: chat_id.to_owned(),
                 cwd: cwd.to_path_buf(),
+                project,
             },
         );
     }

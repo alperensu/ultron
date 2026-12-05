@@ -143,6 +143,10 @@ fn validate(paths: &Paths, chat_id: &str, root: &Path, target: &Path) -> Result<
     if !own_scratch && (real.starts_with(&home) || home.starts_with(&real)) {
         bail!("Ultron ev dizini veya içindeki yollar taşınamaz");
     }
+    // Kasa (ve üstü) çöpe taşınamaz; kasa içine dokunmak yalnız hafıza servisinindir.
+    if ultron_core::policy::path_is_vault_or_related(&real) || ultron_core::policy::path_is_vault_or_related(target) {
+        bail!("hafıza kasası veya içindeki yollar taşınamaz");
+    }
     policy_check(paths, root, &real)?;
     Ok(real)
 }

@@ -86,7 +86,13 @@ pub fn resolve_binary_in(binary: &str, dirs: &[std::path::PathBuf]) -> Result<St
 /// Tüm motorlar için ortak ortam hazırlığı: tur kapsamlı çöp kutusu belirteci
 /// (`ULTRON_TURN_TOKEN`) ve `ultron` ikilisinin bulunduğu dizinin PATH başına eklenmesi.
 pub fn apply_turn_env(req: &TurnRequest, cmd: &mut Command) {
-    match crate::turn_grant::token_for_chat(&req.chat_id) {
+    // Özetleyici sohbeti asla belirteç almaz.
+    let token = if req.chat_id == crate::summarizer::SUMMARY_CHAT {
+        None
+    } else {
+        crate::turn_grant::token_for_chat(&req.chat_id)
+    };
+    match token {
         Some(token) => cmd.env("ULTRON_TURN_TOKEN", token),
         None => cmd.env_remove("ULTRON_TURN_TOKEN"),
     };

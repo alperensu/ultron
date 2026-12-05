@@ -17,6 +17,8 @@ pub const MAX_ACTION_BYTES: usize = 16 * 1024;
 pub const MAX_PENDING_APPROVALS: usize = 64;
 pub const MAX_PENDING_APPROVALS_PER_REQUESTER: usize = 16;
 pub const MAX_RESOLVED_APPROVALS: usize = 256;
+/// Gölge puanı olduğu için 30 gün korunan çözülmüş onayların sert üst sınırı.
+pub const MAX_SHADOW_RETAINED_APPROVALS: usize = 4096;
 pub const MAX_APPROVAL_PAGE: usize = 32;
 pub const MAX_APPROVAL_PAGE_BYTES: usize = 256 * 1024;
 const TELEGRAM_SUMMARY_LIMIT: usize = 48;
@@ -110,6 +112,9 @@ pub struct Approval {
     pub resolved_by: Option<ResolvedBy>,
     #[serde(default)]
     pub kind: ApprovalKind,
+    /// Yerel modelin gölge puanı (yalnız bilgi; karar değildir). Eski kayıtlarda `null`.
+    #[serde(default)]
+    pub shadow: Option<crate::db::approval_shadow::ShadowScoreRow>,
 }
 
 impl Approval {
@@ -651,6 +656,7 @@ impl Db {
             resolved_at: None,
             resolved_by: None,
             kind,
+            shadow: None,
         };
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -746,6 +752,7 @@ impl Db {
         let mut bytes = 128;
         for row in rows {
             let mut row = row?;
+            row.shadow = super::approval_shadow::shadow_score_in(&conn, &row.id).ok().flatten();
             let mut size = serde_json::to_vec(&row)?.len() + 1;
             if size + 128 > MAX_APPROVAL_PAGE_BYTES {
                 // Yeni sınırdan önce yazılmış büyük eylemler listelemeyi kilitlemez.
@@ -794,6 +801,14 @@ impl Db {
     }
 
     pub fn get_approval(&self, id: &str) -> Result<Option<Approval>> {
+        let mut row = self.get_approval_plain(id)?;
+        if let Some(row) = row.as_mut() {
+            row.shadow = self.shadow_score_for(&row.id).ok().flatten();
+        }
+        Ok(row)
+    }
+
+    fn get_approval_plain(&self, id: &str) -> Result<Option<Approval>> {
         self.conn()?
             .query_row(
                 "SELECT id, chat_id, engine, category, reason, action_json, status, created_at,
@@ -855,8 +870,17 @@ impl Db {
 
 fn prune_resolved(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     tx.execute(
+        // Gölge puanı olan çözülmüş onaylar 30 gün boyunca haftalık rapor için korunur ve
+        // 256 satırlık pencereye sayılmaz (sınır 30 günle kendiliğinden kapanır).
         "DELETE FROM approvals WHERE id IN (
         SELECT id FROM approvals WHERE status != 'pending'
+          AND NOT (EXISTS (SELECT 1 FROM approval_shadow_scores s WHERE s.approval_id = approvals.id)
+                   AND julianday(resolved_at) >= julianday('now', '-30 days')
+                   AND approvals.id IN (
+                       SELECT a2.id FROM approvals a2
+                       JOIN approval_shadow_scores s2 ON s2.approval_id = a2.id
+                       WHERE a2.status != 'pending'
+                       ORDER BY a2.resolved_at DESC, a2.id DESC LIMIT 4096))
         ORDER BY resolved_at DESC, id DESC LIMIT -1 OFFSET ?1)",
         [MAX_RESOLVED_APPROVALS],
     )?;
@@ -936,6 +960,7 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Approval> {
             .map(|_| parse(r, 9, true))
             .transpose()?,
         kind: parse(r, 10, true)?,
+        shadow: None,
     })
 }
 
@@ -1293,6 +1318,96 @@ mod tests {
             db.list_approvals(None).unwrap().len(),
             MAX_RESOLVED_APPROVALS
         );
+    }
+
+    #[test]
+    fn scored_resolved_approvals_survive_prune_for_thirty_days() {
+        use crate::memory::contracts::{ApprovalShadowScore, Sha256Hash};
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("db.sqlite")).unwrap();
+        let make = |scored: bool| {
+            let row = db
+                .create_approval(None, EngineId::Claude, RiskCategory::Delete, "test", &action())
+                .unwrap();
+            db.resolve_approval(&row.id, false, ResolvedBy::Desktop).unwrap();
+            drain(&db);
+            if scored {
+                db.insert_shadow_score(&ApprovalShadowScore {
+                    approval_id: row.id.clone(),
+                    model: "m".into(),
+                    prompt_version: "v".into(),
+                    p_safe: 0.5,
+                    measured_at: Utc::now(),
+                    duration_ms: 1,
+                    action_fingerprint: Sha256Hash::of(b"x"),
+                })
+                .unwrap();
+            }
+            row.id
+        };
+        let kept = make(true);
+        let old = make(true);
+        // 31 gün önce çözülmüş puanlı kayıt korunmaz.
+        db.conn()
+            .unwrap()
+            .execute(
+                "UPDATE approvals SET resolved_at = ?2 WHERE id = ?1",
+                params![old, (Utc::now() - chrono::Duration::days(31)).to_rfc3339()],
+            )
+            .unwrap();
+        for _ in 0..MAX_RESOLVED_APPROVALS + 5 {
+            make(false);
+        }
+        db.prune_approvals().unwrap();
+        let ids: Vec<String> = db.list_approvals(None).unwrap().into_iter().map(|a| a.id).collect();
+        assert!(ids.contains(&kept), "30 günlük puanlı onay korunur");
+        assert!(!ids.contains(&old), "30 günü aşan puanlı onay budanır");
+        assert_eq!(ids.len(), MAX_RESOLVED_APPROVALS + 1);
+        assert!(db.get_approval(&kept).unwrap().unwrap().shadow.is_some());
+    }
+
+    #[test]
+    fn scored_resolved_retention_has_a_hard_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("db.sqlite")).unwrap();
+        let template = db
+            .create_approval(None, EngineId::Claude, RiskCategory::Delete, "test", &action())
+            .unwrap();
+        db.resolve_approval(&template.id, false, ResolvedBy::Desktop).unwrap();
+        drain(&db);
+        let total = MAX_SHADOW_RETAINED_APPROVALS + 40;
+        {
+            // Toplu sentetik satırlar doğrudan SQL ile (her çözümde budama yavaş olurdu).
+            let conn = db.conn().unwrap();
+            conn.execute(
+                &format!(
+                    "INSERT INTO approvals(id, chat_id, engine, category, reason, action_json, status,
+                        created_at, resolved_at, resolved_by, requester_id, kind)
+                     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {total})
+                     SELECT 'bulk-' || printf('%06d', n.i), chat_id, engine, category, reason, action_json,
+                        status, created_at, strftime('%Y-%m-%dT%H:%M:%fZ','now'), resolved_by, requester_id, kind
+                     FROM approvals, n WHERE approvals.id = ?1"
+                ),
+                [&template.id],
+            )
+            .unwrap();
+            conn.execute(
+                &format!(
+                    "INSERT INTO approval_shadow_scores(approval_id, model, prompt_version, p_safe,
+                        measured_at, duration_ms, action_fingerprint)
+                     SELECT id, 'm', 'v', 0.5, strftime('%Y-%m-%dT%H:%M:%fZ','now'), 1, 'sha256:' || '{}'
+                     FROM approvals WHERE id LIKE 'bulk-%'",
+                    "0".repeat(64)
+                ),
+                [],
+            )
+            .unwrap();
+        }
+        db.prune_approvals().unwrap();
+        // 30 gün içindeki puanlılar en çok 4096 korunur; fazlası 256 penceresine düşer.
+        let kept: usize = db.conn().unwrap().query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0)).unwrap();
+        assert!(kept <= MAX_SHADOW_RETAINED_APPROVALS + MAX_RESOLVED_APPROVALS, "{kept}");
+        assert!(kept >= MAX_SHADOW_RETAINED_APPROVALS, "{kept}");
     }
 
     #[test]

@@ -24,6 +24,8 @@ use ultron_core::config::SummarizerMode;
 use ultron_core::{Config, Db, EngineId, EventLog, Paths, SessionManager, SessionStatus};
 
 use crate::keepawake::{KeepAwake, KeepAwakeReason};
+use crate::memory_contracts::{MemoryApplication, MemoryError, MemoryToolPort};
+use crate::memory_service::{MemoryService, MemoryServiceConfig};
 use crate::auto_continue::{AutoContinue, AutoContinueDeps, QuotaExhaustedAttempt, QuotaServiceProbe, ResetProbe, reset_from_quota_event};
 use crate::telegram::contracts::*;
 use crate::telegram::control::{CONFIG_LOCK, ControlRole, DesktopPresence, GatewayHealth, GatewayLifecycle, SystemClock, TelegramControl};
@@ -431,6 +433,8 @@ struct State {
     paths: Paths,
     quota: Arc<ultron_core::quota::QuotaService>,
     approvals: Arc<approvals::Approvals>,
+    /// Hafıza servisi; kasa açılamadıysa `None` (hafıza istekleri `Unavailable` döner).
+    memory: Option<Arc<MemoryService>>,
     /// İçe aktarma/silme işlemleri tek seferde bir tane çalışır.
     import_lock: tokio::sync::Mutex<()>,
 }
@@ -757,7 +761,8 @@ pub fn recover_interrupted(db: &Db, log: &EventLog) -> Result<usize> {
 
 /// Çalışma durumu özetleyicisini `summarizer` yapılandırmasına göre seçer.
 /// - `auto`: agy etkinse agy; agy kotaya takılırsa aynı çalıştırmanın kalanında claude-haiku
-///   (Claude etkinse). agy etkin değilse özetleyici yok.
+///   (Claude etkinse). agy etkin değilse ve Claude etkinse doğrudan claude-haiku; ikisi de
+///   kapalıysa özetleyici yok.
 /// - `agy` / `claude-haiku`: yalnız o motor (etkin değilse özetleyici yok).
 /// - `none`: özetleyici yok.
 ///
@@ -783,7 +788,8 @@ pub fn select_summarizer(paths: &Paths, cfg: &Config) -> Result<Box<dyn Summariz
                 _ => Box::new(primary),
             }
         }
-        (SummarizerMode::ClaudeHaiku, _, Some(claude)) => {
+        // Auto + agy yok/kapalı + Claude etkin: resmi Claude-Haiku CLI (izinli motor; yeni API açılmaz).
+        (SummarizerMode::ClaudeHaiku | SummarizerMode::Auto, _, Some(claude)) => {
             Box::new(ClaudeSummarizer::haiku(claude, dir()?))
         }
         _ => Box::new(NullSummarizer),
@@ -797,7 +803,7 @@ pub fn summarizer_kind(cfg: &Config) -> &'static str {
     match cfg.summarizer {
         SummarizerMode::Off => "null",
         SummarizerMode::Agy | SummarizerMode::Auto if enabled(EngineId::Agy) => "agy",
-        SummarizerMode::ClaudeHaiku if enabled(EngineId::Claude) => "claude-haiku",
+        SummarizerMode::ClaudeHaiku | SummarizerMode::Auto if enabled(EngineId::Claude) => "claude-haiku",
         _ => "null",
     }
 }
@@ -821,7 +827,19 @@ async fn start_inner(config: ServerConfig, deps: ServerDependencies) -> Result<S
 
     let db = Arc::new(Db::open(&paths.db)?);
     let log = Arc::new(EventLog::new(db.clone(), paths.clone()));
-    let approvals = Arc::new(approvals::Approvals::new(db.clone(), log.clone(), paths.clone()));
+    let approvals = {
+        let base = approvals::Approvals::new(db.clone(), log.clone(), paths.clone());
+        // Gölge ölçüm yalnız yapılandırılmış/varsayılan Ollaya yolu güvenliyse açılır; yoksa kapalı.
+        let exe = crate::approval_shadow::resolve_exe(cfg.approvals.shadow_ollaya_path.as_deref().map(Path::new));
+        Arc::new(match exe {
+            Some(exe) => base.with_shadow(Arc::new(crate::approval_shadow::ShadowScorer::new(
+                Some(exe),
+                shadow_runner(&paths),
+                db.clone(),
+            ))),
+            None => base,
+        })
+    };
     approvals.recover_pending()?;
     let recovered = recover_interrupted(&db, &log)?;
     if recovered > 0 {
@@ -841,10 +859,11 @@ async fn start_inner(config: ServerConfig, deps: ServerDependencies) -> Result<S
         .with_context(|| format!("pipe oluşturulamadı: {pipe_name}"))?;
 
     let keep = KeepAwake::new();
-    let summarizer = select_summarizer(&paths, &cfg)?;
+    let summarizer = summarizer_for(&paths, &cfg)?;
     let manager = Arc::new(SessionManager::new(db.clone(), log.clone(), cfg.clone(), engines)
         .with_summarizer(summarizer));
     let settings = Arc::new(RwLock::new(cfg.telegram.clone()));
+    let memory = build_memory(&paths, &cfg, &db, &settings).await;
     let presence = Arc::new(DesktopPresence::new(deps.clock.clone()));
     let pending = Arc::new(Mutex::new(HashMap::new()));
     let registrations = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
@@ -878,6 +897,8 @@ async fn start_inner(config: ServerConfig, deps: ServerDependencies) -> Result<S
     app.auto.start()?;
     // Eksik credential/ağ bağlantısı IPC daemon'ının başlamasını engellemez; status gerçek hatayı gösterir.
     let _ = telegram.initialize().await;
+    // Tüm başarısız olabilecek başlatma adımları geçti: tek işçi seti şimdi başlar.
+    let memory_worker = app.manager.start_memory_worker();
     let state = Arc::new(State {
         db,
         log,
@@ -889,11 +910,18 @@ async fn start_inner(config: ServerConfig, deps: ServerDependencies) -> Result<S
         paths: paths.clone(),
         quota: deps.quota,
         approvals,
+        memory: memory.clone(),
         import_lock: tokio::sync::Mutex::new(()),
     });
 
     let cancel = CancellationToken::new();
     let trash_task = tokio::spawn(trash_retention_loop(paths.clone(), cancel.clone()));
+    let maintenance_task = tokio::spawn(memory_maintenance_loop(
+        memory.clone(),
+        state.db.clone(),
+        Duration::from_secs(u64::from(cfg.memory.scan_interval_secs)),
+        cancel.clone(),
+    ));
     let loop_cancel = cancel.clone();
     let loop_name = pipe_name.clone();
     let task = tokio::spawn(async move {
@@ -927,7 +955,11 @@ async fn start_inner(config: ServerConfig, deps: ServerDependencies) -> Result<S
         gateway.shutdown().await;
         state.app.auto.shutdown().await;
         state.app.shutdown().await;
+        state.approvals.shutdown().await;
         let _ = trash_task.await;
+        // Tek işçi seti: bakım döngüsü ve arka plan işçisi DB kapanmadan önce iptal+join edilir.
+        let _ = maintenance_task.await;
+        memory_worker.shutdown().await;
     });
 
     Ok(ServerHandle {
@@ -940,6 +972,167 @@ async fn start_inner(config: ServerConfig, deps: ServerDependencies) -> Result<S
         #[cfg(test)]
         registrations,
     })
+}
+
+/// Özetleyici seçimi; `test-hooks` ile (kök dizine göre) sahte özetleyici enjekte edilebilir.
+fn summarizer_for(paths: &Paths, cfg: &Config) -> Result<Box<dyn Summarizer>> {
+    #[cfg(feature = "test-hooks")]
+    if let Ok(list) = SUMMARIZER.lock()
+        && let Some((_, make)) = list.iter().find(|(root, _)| *root == paths.root)
+    {
+        return Ok(make());
+    }
+    select_summarizer(paths, cfg)
+}
+
+/// Yalnız entegrasyon testleri için sahte özetleyici üreticileri.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub type SummarizerFactory = Arc<dyn Fn() -> Box<dyn Summarizer> + Send + Sync>;
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub static SUMMARIZER: Mutex<Vec<(std::path::PathBuf, SummarizerFactory)>> = Mutex::new(Vec::new());
+
+/// Gölge ölçüm süreç sınırı. Üretimde gerçek Ollaya CLI; `test-hooks` ile sahte sürücü enjekte edilir.
+fn shadow_runner(paths: &Paths) -> Arc<dyn crate::approval_shadow::ShadowRunner> {
+    #[cfg(feature = "test-hooks")]
+    if let Ok(list) = SHADOW_RUNNER.lock()
+        && let Some((_, runner)) = list.iter().find(|(root, _)| *root == paths.root)
+    {
+        return runner.clone();
+    }
+    let _ = paths;
+    Arc::new(crate::approval_shadow::OllayaCliRunner)
+}
+
+/// Yalnız entegrasyon testleri için (kök dizine göre) sahte gölge sürücüsü.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub static SHADOW_RUNNER: Mutex<Vec<(std::path::PathBuf, Arc<dyn crate::approval_shadow::ShadowRunner>)>> =
+    Mutex::new(Vec::new());
+
+/// Kasayı açar, korumalı çalışma zamanı yollarını kaydeder, açılış uzlaştırmasını ve tazelemeyi
+/// Degraded-tolerant çalıştırır. Kasa açılamazsa `None`: daemon başlar, hafıza kapalı kalır.
+async fn build_memory(
+    paths: &Paths,
+    cfg: &Config,
+    db: &Arc<Db>,
+    settings: &Arc<RwLock<ultron_core::config::TelegramConfig>>,
+) -> Option<Arc<MemoryService>> {
+    // Hata yollarında bile varsayılan ve yapılandırılmış ham yol motorlara kapalı kalır.
+    ultron_core::policy::protect_vault_root(&paths.default_vault);
+    if let Some(raw) = &cfg.memory.vault_path {
+        ultron_core::policy::protect_vault_root(Path::new(raw));
+    }
+    let root = match cfg.memory.resolve_vault(paths) {
+        Ok(root) => root,
+        Err(_) => {
+            tracing::warn!("hafıza kasası yolu geçersiz; hafıza kapalı");
+            return None;
+        }
+    };
+    // Açılış başarısız olsa bile yapılandırılmış yol motorlara kapalı kalır.
+    ultron_core::policy::protect_vault_root(&root);
+    let vault = match ultron_core::memory::vault::Vault::open(&root, paths) {
+        Ok(vault) => vault,
+        Err(_) => {
+            tracing::warn!("hafıza kasası açılamadı; hafıza kapalı");
+            return None;
+        }
+    };
+    // Kanonik/alias biçimi ve makbuz dizini (kasa içinde) aynı korumaya girer.
+    ultron_core::policy::protect_vault_root(vault.root());
+    ultron_core::policy::protect_vault_root(&vault.root().join("receipts"));
+    let service = MemoryService::new(MemoryServiceConfig {
+        db: db.clone(),
+        vault,
+        trash: ultron_core::trash::Trash::new(paths),
+        telegram_user_id: cfg.telegram.allowed_user_ids.first().copied(),
+    })
+    .with_live_telegram(settings.clone());
+    match service.recover_on_startup().await {
+        Ok(report) => tracing::info!(completed = report.completed, failed = report.failed, deferred = report.deferred, "hafıza kurtarma tamam"),
+        Err(error) => tracing::warn!(%error, "hafıza kurtarma tamamlanamadı"),
+    }
+    // Tam kasa taraması pipe kabulünü geciktirmez: bakım döngüsü ilk turunda (hizmet başladıktan
+    // sonra) çalışır; o zamana dek arama indeksi bir önceki durumdadır (Degraded).
+    Some(Arc::new(service))
+}
+
+/// Periyodik dış değişiklik taraması ve günlük (30 gün tutmalı) iş temizliği.
+async fn memory_maintenance_loop(
+    memory: Option<Arc<MemoryService>>,
+    db: Arc<Db>,
+    scan_every: Duration,
+    cancel: CancellationToken,
+) {
+    let mut last_prune: Option<tokio::time::Instant> = None;
+    let mut first = true;
+    loop {
+        if !first {
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(scan_every) => {}
+            }
+        }
+        first = false;
+        let due = last_prune.is_none_or(|t| t.elapsed() >= Duration::from_secs(24 * 3600));
+        if due {
+            last_prune = Some(tokio::time::Instant::now());
+            let db = db.clone();
+            let cutoff = chrono::Utc::now() - chrono::Duration::days(30);
+            let _ = tokio::task::spawn_blocking(move || db.memory_prune_jobs(cutoff)).await;
+        }
+        if let Some(memory) = &memory {
+            let id = format!("auto-{}", uuid::Uuid::new_v4().simple());
+            // Tarama kapanışı geciktirmez: iptalde bırakılır (spawn_blocking işi kendiliğinden biter).
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                result = memory.refresh(id) => {
+                    if result.is_err() {
+                        tracing::debug!("periyodik hafıza taraması tamamlanamadı");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Hafıza isteğini servise yönlendirir; yetki çağıranda (`dispatch`) denetlenmiştir.
+async fn memory_dispatch(st: &State, request: Request) -> Result<Value, MemoryError> {
+    let svc = st.memory.as_ref().ok_or(MemoryError::Unavailable)?;
+    let json = |v: serde_json::Result<Value>| v.map_err(|_| MemoryError::Unavailable);
+    match request {
+        Request::MemoryList { cursor, limit, project, memory_type } => {
+            json(serde_json::to_value(svc.list(cursor, limit, project, memory_type).await?))
+        }
+        Request::MemoryGet { id } => json(serde_json::to_value(svc.get(id).await?)),
+        Request::MemorySearch { query, project, limit } => {
+            json(serde_json::to_value(svc.search(query, project, limit).await?))
+        }
+        Request::MemoryCapture(req) => json(serde_json::to_value(svc.capture(req).await?)),
+        Request::MemoryUpdate(req) => json(serde_json::to_value(svc.update(req).await?)),
+        Request::MemoryDelete { request_id, id, expected_revision } => {
+            svc.delete(request_id, id, expected_revision).await?;
+            Ok(Value::Null)
+        }
+        Request::MemorySuggestions { status, cursor, limit } => {
+            json(serde_json::to_value(svc.suggestions(status, cursor, limit).await?))
+        }
+        Request::MemoryResolveSuggestion { request_id, id, accept, expected_candidate_hash } => json(
+            serde_json::to_value(svc.resolve_suggestion(request_id, id, accept, expected_candidate_hash).await?),
+        ),
+        Request::MemoryRefresh { request_id } => json(serde_json::to_value(svc.refresh(request_id).await?)),
+        Request::ApprovalsShadowReport { since_days, from, to } => {
+            json(serde_json::to_value(svc.shadow_report(since_days, from, to).await?))
+        }
+        Request::MemoryToolSearch { token, query, limit } => {
+            json(serde_json::to_value(svc.memory_search(&token, query, limit).await?))
+        }
+        Request::MemoryToolGet { token, id } => json(serde_json::to_value(svc.memory_get(&token, id).await?)),
+        _ => Err(MemoryError::InvalidRequest),
+    }
 }
 
 enum Flow {
@@ -1216,8 +1409,8 @@ async fn dispatch(
     cancel: &CancellationToken,
 ) -> Result<Flow> {
     match request {
-        // Aşama 5a Task 1: hafıza/gölge rapor istekleri tel sözleşmesine eklendi ancak servis
-        // Task 8'de bağlanır. Yetki ve sınırlar şimdiden uygulanır; başarı simüle edilmez.
+        // Aşama 5a: hafıza istekleri. Masaüstü işlemleri onaylayıcı ister; motor araçları canlı
+        // tur belirteciyle requester rolünde çalışır. Sınırlar her istekte `validate_memory` ile.
         request @ (Request::MemoryList { .. }
         | Request::MemoryGet { .. }
         | Request::MemorySearch { .. }
@@ -1227,10 +1420,16 @@ async fn dispatch(
         | Request::MemorySuggestions { .. }
         | Request::MemoryResolveSuggestion { .. }
         | Request::MemoryRefresh { .. }
-        | Request::ApprovalsShadowReport { .. }) => {
-            require_approver(auth)?;
+        | Request::ApprovalsShadowReport { .. }
+        | Request::MemoryToolSearch { .. }
+        | Request::MemoryToolGet { .. }) => {
+            if !matches!(request, Request::MemoryToolSearch { .. } | Request::MemoryToolGet { .. }) {
+                require_approver(auth)?;
+            }
             request.validate_memory().map_err(|e| anyhow!(e.to_string()))?;
-            Err(crate::memory_contracts::not_wired_error())
+            let data = memory_dispatch(st, request).await.map_err(|e| anyhow!(e.to_string()))?;
+            ok(writer, data).await?;
+            Ok(Flow::Continue)
         }
         Request::TelegramStatus => {
             ok(writer, serde_json::to_value(st.telegram.status().map_err(gateway_error)?)?).await?;
@@ -1413,6 +1612,13 @@ async fn dispatch(
             archived,
             project_id,
         } => {
+            // Proje bağı değişimi hafıza kapsamını belirler: onaylayıcı ister ve çalışan tur varken reddedilir.
+            if project_id.is_some() {
+                require_approver(auth)?;
+                if st.app.manager.turn_active(&chat_id) {
+                    return Err(anyhow!("bu sohbette çalışan bir tur var; proje değiştirilemez"));
+                }
+            }
             let title = match title.as_deref().map(str::trim) {
                 Some("") => return Err(anyhow!("başlık boş olamaz")),
                 Some(t) => Some(t),
@@ -1564,6 +1770,10 @@ async fn dispatch(
             Ok(Flow::Continue)
         }
         Request::Send { chat_id, cwd, engine, text, policy, elevated, project_id } => {
+            // Proje bağı hafıza kapsamını belirler: requester bağlayamaz (UpdateChat ile aynı kural).
+            if project_id.is_some() {
+                require_approver(auth)?;
+            }
             if let Some(id) = &project_id {
                 anyhow::ensure!(st.db.get_project(id)?.is_some(), "proje bulunamadı: {id}");
             }
@@ -2198,7 +2408,8 @@ mod tests {
         let db = Db::open(&paths.db).unwrap();
         seed(&db, "p1", "Ödeme", &cwd, None);
         let h = start_with(&paths, &unique_pipe(), &[STARTED, REPLY, DONE]).await;
-        let mut client = connect(&h).await;
+        // Proje bağlayan Send onaylayıcı rolü ister.
+        let mut client = ipc::Client::connect(h.pipe_name(), h.approver_token()).await.unwrap();
         client
             .send(&Request::Send {
                 chat_id: Some("bound".into()),
@@ -2258,8 +2469,14 @@ mod tests {
         assert_eq!(enabled.kind(), "agy");
         assert!(paths.run.join("summarizer").is_dir());
 
+        // agy kapalı: Auto, Claude etkinse Claude-Haiku'ya düşer; Claude da kapalıysa özetleyici yok.
         let disabled = select_summarizer(&paths, &config_with_agy(false)).unwrap();
-        assert_eq!(disabled.kind(), "null");
+        assert_eq!(disabled.kind(), "claude-haiku");
+        let mut none = config_with_agy(false);
+        for engine in none.engines.iter_mut().filter(|e| e.id == EngineId::Claude) {
+            engine.enabled = false;
+        }
+        assert_eq!(select_summarizer(&paths, &none).unwrap().kind(), "null");
     }
 
     #[test]
@@ -2278,9 +2495,16 @@ mod tests {
         assert_eq!(select_summarizer(&paths, &auto).unwrap().kind(), "agy");
         assert_eq!(summarizer_kind(&auto), "agy");
         // auto + agy kapalı: özetleyici yok (Claude'a sessizce geçilmez).
+        // agy yok + Claude etkin: Auto doğrudan Claude-Haiku seçer.
         let auto_off = with_mode(SummarizerMode::Auto, false);
-        assert_eq!(select_summarizer(&paths, &auto_off).unwrap().kind(), "null");
-        assert_eq!(summarizer_kind(&auto_off), "null");
+        assert_eq!(select_summarizer(&paths, &auto_off).unwrap().kind(), "claude-haiku");
+        assert_eq!(summarizer_kind(&auto_off), "claude-haiku");
+        let mut neither = with_mode(SummarizerMode::Auto, false);
+        for engine in neither.engines.iter_mut().filter(|e| e.id == EngineId::Claude) {
+            engine.enabled = false;
+        }
+        assert_eq!(select_summarizer(&paths, &neither).unwrap().kind(), "null");
+        assert_eq!(summarizer_kind(&neither), "null");
         let haiku = with_mode(SummarizerMode::ClaudeHaiku, false);
         assert_eq!(select_summarizer(&paths, &haiku).unwrap().kind(), "claude-haiku");
         assert_eq!(summarizer_kind(&haiku), "claude-haiku");

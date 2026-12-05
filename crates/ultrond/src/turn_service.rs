@@ -198,6 +198,12 @@ impl TurnService {
                 path
             } else { request.cwd };
         if !cwd.is_absolute() { return Err(GatewayError::InvalidInput); }
+        // Hafıza kasası (ya da içi) çalışma dizini olamaz; kanonik biçim de denetlenir.
+        if ultron_core::policy::path_is_inside_vault(&cwd)
+            || std::fs::canonicalize(&cwd).is_ok_and(|c| ultron_core::policy::path_is_inside_vault(&c))
+        {
+            return Err(GatewayError::InvalidInput);
+        }
         let engine = request.engine.or(deps.db.chat_engine(&chat_id).map_err(unavailable)?).unwrap_or(deps.config.default_engine);
         // Motor yokluğu Busy değildir. SessionManager kayıt/rezervasyonu tek yerde doğrular.
         if !deps.config.engines.iter().any(|e| e.id == engine && e.enabled) { return Err(GatewayError::Unavailable); }
@@ -265,7 +271,7 @@ impl TurnService {
                 if let Some(id) = elevation { wait_elevation(&inner.deps, &id, &execution.reservation.cancellation_token()).await.map_err(unavailable)?; }
                 // Devam girişinin taze grant'ini SessionManager üretir.
                 let _grant = matches!(&execution.source, ExecutionSource::AcceptedUser(_))
-                    .then(|| ultron_core::turn_grant::issue(&chat_id, &execution.cwd));
+                    .then(|| ultron_core::turn_grant::issue_for_chat(&inner.deps.db, &chat_id, &execution.cwd));
                 let outcome = run_audited(&inner.deps.manager, &inner.deps.log, &chat_id, inner.deps.executor.execute(execution)).await.map_err(unavailable)?;
                 let end_seq = if remote && matches!(outcome, TurnOutcome::Cancelled) {
                     // Ready sınırı iptal olayını işaret eder; restart aynı sonucu okuyabilir.

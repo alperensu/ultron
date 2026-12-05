@@ -91,7 +91,12 @@ pub trait MemoryApplication: Send + Sync {
         expected_candidate_hash: Sha256Hash,
     ) -> BoxFuture<'_, Result<MemorySuggestion, MemoryError>>;
     fn refresh(&self, request_id: String) -> BoxFuture<'_, Result<MemoryRefreshReport, MemoryError>>;
-    fn shadow_report(&self, since_days: Option<u32>) -> BoxFuture<'_, Result<ShadowReport, MemoryError>>;
+    fn shadow_report(
+        &self,
+        since_days: Option<u32>,
+        from: Option<String>,
+        to: Option<String>,
+    ) -> BoxFuture<'_, Result<ShadowReport, MemoryError>>;
 }
 
 /// Telegram'dan doğrulanmış güncelleme referansı; yalnız ağ geçidi, allowlist ve güncelleme

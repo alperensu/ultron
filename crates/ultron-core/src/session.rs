@@ -22,7 +22,6 @@ use crate::engine::{Engine, ToolPolicy, TurnOutcome, TurnRequest, agy, run_turn}
 use crate::eventlog::EventLog;
 use crate::events::{EngineEvent, SwitchReason};
 use crate::external;
-use crate::handoff::build_handoff_before;
 use crate::prompts::{self, Role};
 use crate::summarizer::{NullSummarizer, Summarizer};
 use crate::memory::background::{
@@ -141,6 +140,8 @@ pub struct SessionManager {
     engines: HashMap<EngineId, Arc<dyn Engine>>,
     workstate: Arc<WorkStateService>,
     background: MemoryBackground,
+    /// Native oturum başına enjekte edilmiş `(id, revision)` kaydı (resume'da tekrar yok).
+    memory_ledger: Mutex<crate::memory::retrieval::InjectionLedger>,
     active: ActiveTurns,
     audit_reports: broadcast::Sender<audit::AuditReport>,
 }
@@ -157,6 +158,7 @@ impl SessionManager {
         SessionManager {
             workstate: Arc::new(WorkStateService::new(db.clone(), Box::new(NullSummarizer))),
             background: MemoryBackground::new(db.clone(), BackgroundConfig::default()),
+            memory_ledger: Mutex::new(crate::memory::retrieval::InjectionLedger::new()),
             db,
             log,
             cfg,
@@ -227,6 +229,59 @@ impl SessionManager {
         if let Some(code) = failure {
             let _ = self.workstate.set_summary_status(chat_id, code, end_seq);
         }
+    }
+
+    /// Bu tur için motor kitlesine uygun hafıza bağlamını getirir. Kitle her motor/oturum
+    /// değişiminde yeniden hesaplanır (motorlar daima uzak kitledir; Desktop bağlamı türce
+    /// reddedilir). Hata/boş sonuçta `None`: tur hafızasız devam eder, kullanıcı olayı değişmez.
+    fn memory_context(
+        &self,
+        session_id: &str,
+        project_id: Option<&str>,
+        text: &str,
+    ) -> Option<crate::memory::retrieval::EngineMemoryContext> {
+        use crate::memory::retrieval::{default_audience, retrieve_for_session};
+        let project = match project_id {
+            Some(id) => match self.db.get_project(id) {
+                Ok(Some(info)) => Some(info.name),
+                _ => return None, // proje çözülemezse projeli notlar açılmasın
+            },
+            None => None,
+        };
+        let budget = crate::memory::MemoryBudget {
+            max_tokens: self.cfg.memory.retrieval_max_tokens,
+            max_chars: self.cfg.memory.retrieval_max_chars,
+        };
+        let mut ledger = self.memory_ledger.lock().ok()?;
+        match retrieve_for_session(
+            &self.db,
+            &mut ledger,
+            session_id,
+            text,
+            default_audience(),
+            project.as_deref(),
+            self.cfg.memory.retrieval_max_items as usize,
+            budget,
+        ) {
+            Ok(ctx) if !ctx.items.is_empty() => Some(ctx),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(%error, "hafıza bağlamı getirilemedi; tur hafızasız sürüyor");
+                None
+            }
+        }
+    }
+
+    /// Yalnız blok prompta GERÇEKTEN girdiyse çağrılır.
+    fn record_memory(&self, session_id: &str, ctx: &crate::memory::retrieval::EngineMemoryContext) {
+        if let Ok(mut ledger) = self.memory_ledger.lock() {
+            ledger.record(session_id, ctx);
+        }
+    }
+
+    /// Motor komut satırı sınırına uyan prompt denetimi (agy dışı motorlarda sınır yok).
+    fn prompt_fits(engine: EngineId) -> impl Fn(&str) -> bool {
+        move |prompt: &str| engine != EngineId::Agy || agy::instructions_fit(prompt)
     }
 
     /// Codex/agy denetim sonuçları. Ortak PolicyViolation/bildirim adaptörü bu akışı tüketebilir.
@@ -590,13 +645,21 @@ impl SessionManager {
         // Devam yönergesi yeni bir kullanıcı hedefi değildir; özgün hedef ve
         // tamamlanmış etkiler bağlam olarak taşınır, eski çağrı yeniden sunulmaz.
         let text = continuation.as_deref().unwrap_or(text);
-        let prompt = if resumed {
-            match &external {
-                Some(ext) => format!("[SON OTURUMDAN BERİ DEĞİŞENLER]\n{ext}\n\n{text}"),
+        // Hafıza yalnız prompt'a eklenir; kullanıcının olayı (UserText) yeniden yazılmaz.
+        let memory = self.memory_context(&session.id, project_id.as_deref(), text);
+        let fits = Self::prompt_fits(engine);
+        let (prompt, memory_in_prompt) = if resumed {
+            let base = match &external {
+                Some(ext) => format!("[SON OTURUMDAN BERİ DEĞİŞENLER]
+{ext}
+
+{text}"),
                 None => text.to_string(),
-            }
+            };
+            let composed = prompts::append_memory(base, memory.as_ref(), &fits);
+            (composed.text, composed.memory_included)
         } else if had_events {
-            let pack = build_handoff_before(
+            let pack = crate::handoff::build_handoff_with_memory(
                 &self.db,
                 chat_id,
                 match source { UserSource::Accepted { event, .. } => Some(event.seq), _ => None },
@@ -604,11 +667,18 @@ impl SessionManager {
                 HANDOFF_RECENT_MESSAGES,
                 external.as_deref(),
                 Some(cwd),
+                memory.as_ref(),
             )?;
-            format!("{}\n\n{text}", pack.text)
+            (format!("{}
+
+{text}", pack.text), pack.memory_included)
         } else {
-            text.to_string()
+            let composed = prompts::append_memory(text.to_string(), memory.as_ref(), &fits);
+            (composed.text, composed.memory_included)
         };
+        if memory_in_prompt && let Some(ctx) = &memory {
+            self.record_memory(&session.id, ctx);
+        }
 
         let user_seq = match source {
             UserSource::Accepted { event, .. } => event.seq,
@@ -625,7 +695,7 @@ impl SessionManager {
 
         // Devam adımı her seferinde güncel yetki alır; önceki tur token'ı kullanılamaz.
         let _fresh_grant = matches!(source, UserSource::Quota(_))
-            .then(|| crate::turn_grant::issue(chat_id, cwd));
+            .then(|| crate::turn_grant::issue_for_chat(&self.db, chat_id, cwd));
 
         let req = TurnRequest {
             chat_id: chat_id.to_string(),
@@ -653,7 +723,9 @@ impl SessionManager {
                 },
             )?;
             // Bu turun kullanıcı mesajı zaten günlükte; pakete girmesin diye kendisinden önceki olaylar alınır.
-            let pack = build_handoff_before(
+            // Yeni oturum yeni defter anahtarıdır: hafıza yeniden hesaplanır ve pakete girer.
+            let retry_memory = self.memory_context(&session.id, project_id.as_deref(), text);
+            let pack = crate::handoff::build_handoff_with_memory(
                 &self.db,
                 chat_id,
                 if matches!(source, UserSource::Quota(_)) { None } else { Some(user_seq) },
@@ -661,7 +733,11 @@ impl SessionManager {
                 HANDOFF_RECENT_MESSAGES,
                 external.as_deref(),
                 Some(cwd),
+                retry_memory.as_ref(),
             )?;
+            if pack.memory_included && let Some(ctx) = &retry_memory {
+                self.record_memory(&session.id, ctx);
+            }
             let retry = TurnRequest {
                 chat_id: chat_id.to_string(),
                 cwd: cwd.to_path_buf(),
@@ -897,6 +973,11 @@ VERI-{nonce}>>>
         self.switch_inner(chat_id, to, reason)
     }
 
+    /// Sohbette çalışan bir tur var mı.
+    pub fn turn_active(&self, chat_id: &str) -> bool {
+        self.active.lock().map(|map| map.contains_key(chat_id)).unwrap_or(true)
+    }
+
     /// Çalışan turu iptal eder (süreç ağacı sonlandırılır; oturum `Interrupted` olur).
     pub async fn cancel(&self, chat_id: &str) -> Result<()> {
         let token = self
@@ -1126,7 +1207,9 @@ impl TurnSummary {
 }
 
 fn check_chat_id(id: &str) -> Result<()> {
+    // Özetleyici turlarının sohbet kimliği rezervedir; requester turları onu kullanamaz.
     if id.is_empty()
+        || id == crate::summarizer::SUMMARY_CHAT
         || !id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')

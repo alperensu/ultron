@@ -17,6 +17,69 @@ use ultron_core::config::TelegramConfig;
 use crate::telegram::contracts::{BoxFuture, GatewayError, TurnOrigin};
 use crate::turn_service::ToolApprovalResolver;
 
+/// `.` ve `..` bileşenlerini dosya sistemine bakmadan temizler (Win32 de aynısını yapar).
+fn lexical_normalize(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Yolun var olan en yakın atasını kanonikleştirip kalanı ekler (henüz olmayan hedefler için).
+fn canonical_target(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut rest = Vec::new();
+    let mut cur = lexical_normalize(path);
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(&cur) {
+            return Some(rest.iter().rev().fold(canon, |acc, part| acc.join(part)));
+        }
+        let name = cur.file_name()?.to_owned();
+        rest.push(name);
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+fn vault_canonical_hit(action: &Action, ctx: &PolicyContext) -> bool {
+    let base = ctx.project_root.as_deref().unwrap_or(&ctx.workspace_root);
+    let abs = |p: &std::path::Path| if p.is_absolute() { p.to_path_buf() } else { base.join(p) };
+    // `ancestor_too`: kanonik hedef kasanın atasıysa (junction -> üst dizin) yıkıcı/özyinelemeli
+    // eylemler de kasaya dokunur.
+    let hit = |p: &std::path::Path, ancestor_too: bool| {
+        canonical_target(p).is_some_and(|c| {
+            if ancestor_too { policy::path_is_vault_or_related(&c) } else { policy::path_is_inside_vault(&c) }
+        })
+    };
+    match action {
+        Action::FileWrite { path } => hit(&abs(path), false),
+        Action::FileDelete { path } => hit(&abs(path), true),
+        Action::Shell { command, cwd } => {
+            hit(&abs(cwd), false)
+                || policy::shell_path_candidates_flagged(command, &abs(cwd)).iter().any(|(c, sens)| hit(c, *sens))
+        }
+        Action::ToolCall { tool, input } => {
+            let ancestor_too = policy::tool_is_recursive(tool);
+            let mut hit_any = policy::tool_path_candidates(input, base).iter().any(|c| hit(c, ancestor_too));
+            for command in policy::tool_shell_commands(input) {
+                hit_any |= policy::shell_path_candidates_flagged(&command, base).iter().any(|(c, sens)| hit(c, *sens));
+            }
+            hit_any
+        }
+        Action::Network { .. } => false,
+    }
+}
+
 pub struct Approvals {
     db: Arc<Db>,
     paths: Paths,
@@ -26,6 +89,11 @@ pub struct Approvals {
     /// Sohbeti olmayan onaylar da küresel canlı akışta yayınlanır.
     global: broadcast::Sender<StoredEvent>,
     delivery: Mutex<()>,
+    /// Gölge ölçüm (yalnız gözlem). `None`: özellik kapalı.
+    shadow: Option<Arc<crate::approval_shadow::ShadowScorer>>,
+    shadow_tasks: Mutex<tokio::task::JoinSet<()>>,
+    /// `shutdown` sonrası yeni Ask ve gölge görevi kabul edilmez.
+    closed: std::sync::atomic::AtomicBool,
 }
 
 pub const MAX_APPROVAL_WAIT_SECS: u32 = 300;
@@ -48,7 +116,69 @@ impl Approvals {
             telegram_gateways: AtomicUsize::new(0),
             global: broadcast::channel(1024).0,
             delivery: Mutex::new(()),
+            shadow: None,
+            shadow_tasks: Mutex::new(tokio::task::JoinSet::new()),
+            closed: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Gölge puanlayıcıyı bağlar. Puanlayıcı karar vermez; Ask kaydından sonra arka planda çalışır.
+    #[must_use]
+    pub fn with_shadow(mut self, scorer: Arc<crate::approval_shadow::ShadowScorer>) -> Self {
+        self.shadow = Some(scorer);
+        self
+    }
+
+    /// Bekleyen gölge ölçümlerini iptal eder ve bekler (kapanış; sızan görev kalmaz).
+    pub async fn shutdown(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let mut tasks = match self.shadow_tasks.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(_) => return,
+        };
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
+
+    /// Ask kalıcı kaydından sonra salt gözlem ölçümü başlatır; onayı geciktirmez ve değiştirmez.
+    fn spawn_shadow(&self, approval_id: &str, chat_id: Option<&str>, snapshot: crate::approval_shadow::ShadowSnapshot) {
+        let Some(scorer) = self.shadow.clone() else {
+            return;
+        };
+        let global = self.global.clone();
+        let id = approval_id.to_owned();
+        let chat = chat_id.unwrap_or_default().to_owned();
+        let Ok(mut tasks) = self.shadow_tasks.lock() else {
+            return;
+        };
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(async move {
+            let Ok(outcome) = scorer.score(&id, &snapshot).await else {
+                return;
+            };
+            let event = ultron_core::EngineEvent::ApprovalShadowScored {
+                approval_id: id.clone(),
+                model: crate::approval_shadow::MODEL.to_string(),
+                prompt_version: crate::approval_shadow::PROMPT_VERSION.to_string(),
+                p_safe: outcome.p_safe,
+            };
+            if let Ok(payload) = serde_json::to_value(event) {
+                let kind = payload["type"].as_str().unwrap_or_default().to_owned();
+                // Kalıcı sıra yok (seq 0): geçici canlı yayın; kalıcı kayıt DB'deki puandır.
+                let _ = global.send(StoredEvent {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    chat_id: chat,
+                    session_id: None,
+                    seq: 0,
+                    ts: chrono::Utc::now(),
+                    kind,
+                    payload,
+                });
+            }
+        });
     }
 
     pub fn subscribe_global(&self) -> broadcast::Receiver<StoredEvent> {
@@ -221,6 +351,9 @@ impl Approvals {
         wait_secs: u32,
         requester_id: Option<&str>,
     ) -> Result<Decision> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Ok(Decision::Deny { reason: "servis kapanıyor; işlem reddedildi".into() });
+        }
         ultron_core::db::approvals::validate_action_size(&action)?;
         if wait_secs > MAX_APPROVAL_WAIT_SECS {
             bail!("onay bekleme süresi en çok 300 saniye olabilir");
@@ -265,10 +398,24 @@ impl Approvals {
                 });
             }
         };
+        // Kasa: var olan hedef/üst dizinler kanonikleştirilir (symlink/junction/8.3 takma adları
+        // çözülür); kasaya düşen her yazma/silme/cwd koşulsuz Deny'dır.
+        if vault_canonical_hit(&action, &context) {
+            return Ok(Decision::Deny {
+                reason: "Hafıza kasasına motor erişimi yasaktır; hafıza araçlarını kullan".into(),
+            });
+        }
         let (reason, category) = match policy::evaluate(&action, &cfg, &context) {
             Decision::Ask { reason, category } => (reason, category),
             decision => return Ok(decision),
         };
+        let shadow_snapshot = self.shadow.as_ref().and_then(|_| {
+            crate::approval_shadow::ShadowSnapshot::from_ask(
+                &Decision::Ask { reason: reason.clone(), category },
+                &action,
+                &context.workspace_root,
+            )
+        });
         let deadline = Instant::now() + Duration::from_secs(u64::from(wait_secs));
         let (row, mut rx) = {
             let mut waiters = self
@@ -318,6 +465,10 @@ impl Approvals {
             }
             (row, rx)
         };
+        // Kalıcı Ask kaydı ve yayın tamam: salt gözlem arka planda başlar (çözümü beklemez).
+        if let Some(snapshot) = shadow_snapshot {
+            self.spawn_shadow(&row.id, row.chat_id.as_deref(), snapshot);
+        }
         let (status, by) = match tokio::time::timeout_at(deadline, &mut rx).await {
             Ok(Ok((status, by))) => (status, Some(by)),
             Ok(Err(_)) => (ApprovalStatus::Denied, None),

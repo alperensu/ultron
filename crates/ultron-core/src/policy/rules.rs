@@ -37,12 +37,55 @@ fn uncertain() -> Decision {
 /// Sabit retler önce değerlendirilir. Gerekçeler eylem metnini ve sırları içermez.
 /// Yol eşlemesi yan etkisiz ve sözcükseldir; symlink çözümlemesi yapmaz.
 pub fn evaluate(action: &Action, cfg: &PolicyConfig, ctx: &PolicyContext) -> Decision {
+    let decision = evaluate_inner(action, cfg, ctx);
+    // Derinlemesine savunma: kasa kökü (ya da son bileşen adı) komut metninde geçiyorsa Allow
+    // yerine Ask (Deny aynen kalır). Hafıza araçları (kendi sıkı şekli) hariç.
+    if decision == Decision::Allow {
+        let text = match action {
+            Action::Shell { command, .. } => Some(command.clone()),
+            Action::FileWrite { path } | Action::FileDelete { path } => Some(path.to_string_lossy().into_owned()),
+            Action::ToolCall { tool, .. } if tool.starts_with("mcp__ultron_memory__") => None,
+            Action::ToolCall { input, .. } => Some(input.to_string()),
+            Action::Network { .. } => None,
+        };
+        if text.is_some_and(|t| soft_mentions_vault(&t)) {
+            return ask(RiskCategory::Secrets);
+        }
+    }
+    decision
+}
+
+/// Kasa kök dizesi ya da son yol bileşeni (>= 4 karakter) metinde geçiyor mu (büyük/küçük harf yok).
+fn soft_mentions_vault(text: &str) -> bool {
+    let roots = vault_roots();
+    if roots.is_empty() {
+        return false;
+    }
+    let flat = text.replace('\\', "/").to_lowercase();
+    roots.iter().any(|root| {
+        flat.contains(root.as_str())
+            || root
+                .rsplit('/')
+                .find(|part| !part.is_empty())
+                .is_some_and(|last| last.len() >= 4 && flat.contains(last))
+    })
+}
+
+fn evaluate_inner(action: &Action, cfg: &PolicyConfig, ctx: &PolicyContext) -> Decision {
     match action {
         Action::Shell { command, cwd } => evaluate_shell(command, cwd, cfg, ctx),
         Action::FileWrite { path } => {
+            if path_hits_vault(&path.to_string_lossy(), &base(ctx).to_string_lossy(), false) {
+                return vault_denied();
+            }
             path_risk(path, base(ctx), cfg, ctx).map_or(Decision::Allow, ask)
         }
-        Action::FileDelete { .. } => ask(RiskCategory::Delete),
+        Action::FileDelete { path } => {
+            if path_hits_vault(&path.to_string_lossy(), &base(ctx).to_string_lossy(), true) {
+                return vault_denied();
+            }
+            ask(RiskCategory::Delete)
+        }
         Action::Network { url } => {
             if bypass(url) {
                 denied()
@@ -51,6 +94,12 @@ pub fn evaluate(action: &Action, cfg: &PolicyConfig, ctx: &PolicyContext) -> Dec
             }
         }
         Action::ToolCall { tool, input } => evaluate_tool(tool, input, cfg, ctx),
+    }
+}
+
+fn vault_denied() -> Decision {
+    Decision::Deny {
+        reason: "Hafıza kasasına motor erişimi yasaktır; hafıza araçlarını kullan".into(),
     }
 }
 
@@ -121,12 +170,24 @@ fn evaluate_shell(command: &str, cwd: &Path, cfg: &PolicyConfig, ctx: &PolicyCon
     {
         return denied();
     }
+    // Kasa: koşulsuz Deny (Ask/Full/allow_list yok). Uncertain ayrıştırmada bile ham metin taranır.
+    let vault = vault_shell_verdict(command, &parsed.commands, &cwd.to_string_lossy());
+    if matches!(vault, VaultVerdict::Deny) {
+        return vault_denied();
+    }
+    // `git -c anahtar=değer`: komut yürütme/yol değiştiren anahtarlar onay ister (allow_list açamaz).
+    if parsed.commands.iter().any(|args| git_dangerous_config(args)) {
+        return ask(RiskCategory::SystemConfig);
+    }
     // Ortam dökümü (tur belirteci dahil) sır erişimidir; allow_list ile açılamaz.
     if env_dump(command, &parsed.commands) {
         return ask(RiskCategory::Secrets);
     }
     if parsed.uncertain {
         return uncertain();
+    }
+    if matches!(vault, VaultVerdict::Unknown) {
+        return ask(RiskCategory::Secrets);
     }
     // Sabit sır sınırı allow_list ile kaldırılamaz. Genişletmeleri çalıştırmadan çözümleyemeyiz.
     if sensitive_runtime_access(&parsed.commands, &cwd.to_string_lossy())
@@ -170,6 +231,10 @@ fn evaluate_shell(command: &str, cwd: &Path, cfg: &PolicyConfig, ctx: &PolicyCon
         .any(|allowed| allowed.trim().eq_ignore_ascii_case(command.trim()))
     {
         return Decision::Allow;
+    }
+    // Kodlanmış/sarmalanmış komut çözümlendi ama güvenilir sayılmaz: özgün risk yoksa Allow yerine Ask.
+    if decision == Decision::Allow && parsed.never_allow {
+        return uncertain();
     }
     decision
 }
@@ -229,6 +294,7 @@ fn reads_content_or_recurses(args: &[String]) -> bool {
                 | "gci"
                 | "ls"
                 | "dir"
+                | "tree"
                 | "find"
                 | "copy-item"
                 | "cpi"
@@ -551,6 +617,510 @@ fn secret_path(path: &str) -> bool {
     })
 }
 
+/// Hafıza kasası kökleri (normalleştirilmiş, küçük harf, `/`). Çalışma zamanı (`run\\`) kökünden
+/// AYRI sınıftır: kasaya dokunan her motor eylemi koşulsuz `Deny` olur (Ask/Full/allow_list yok).
+static VAULT_ROOTS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+/// Kasa kökünü (ham ve kanonik biçimleri ayrı ayrı) kaydeder. `~ [ ] $ %` gibi karakterler
+/// içeren yollar da kaydedilir (`resolve` kullanılmaz; yalnız `normalized`). Süreç boyunca
+/// yalnız genişler.
+pub fn protect_vault_root(path: &Path) {
+    let text = path.to_string_lossy();
+    let root = normalized(&text);
+    if root.is_empty() || root == "/" {
+        return;
+    }
+    if let Ok(mut roots) = VAULT_ROOTS.write()
+        && !roots.contains(&root)
+    {
+        // Sınırlı birikim: en eski kök düşer (normal kullanımda 2-3 kök vardır).
+        if roots.len() >= MAX_VAULT_ROOTS {
+            roots.remove(0);
+        }
+        roots.push(root);
+    }
+}
+
+/// Kayıtlı kök üst sınırı.
+const MAX_VAULT_ROOTS: usize = 64;
+
+/// Yalnız testler için: kayıtlı kasa köklerini sıfırlar.
+#[doc(hidden)]
+pub fn reset_vault_roots_for_tests() {
+    if let Ok(mut roots) = VAULT_ROOTS.write() {
+        roots.clear();
+    }
+}
+
+fn vault_roots() -> Vec<String> {
+    VAULT_ROOTS.read().map(|roots| roots.clone()).unwrap_or_default()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VaultRel {
+    None,
+    /// Yol kasanın kendisi ya da içi.
+    Inside,
+    /// Yol kasanın atası (kasayı da kapsar).
+    Ancestor,
+}
+
+/// Metin (yol, JSON dizesi, komut) kasa kökünü yazıyor mu: eğik çizgi/harf/aygıt öneki fark etmez.
+fn mentions_vault(text: &str) -> bool {
+    let roots = vault_roots();
+    if roots.is_empty() {
+        return false;
+    }
+    let flat = without_device_prefix(text)
+        .replace('\\', "/")
+        .replace("/?/", "/")
+        .to_lowercase();
+    // Kök yalnızca tam yol bileşeni olarak eşleşir: `harness-brain-eski` gibi kardeş adlar değil.
+    roots.iter().any(|root| {
+        flat.match_indices(root.as_str()).any(|(at, _)| {
+            let before_ok = flat[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            let after_ok = flat[at + root.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '|' | '&' | ')' | ',' | '>' | '<'));
+            before_ok && after_ok
+        })
+    })
+}
+
+/// Yolu `cwd`'ye göre çözer ve kasayla ilişkisini verir. Joker içeren yollarda joker öncesi
+/// önek karşılaştırılır. Çözümlenemeyen yazımlar (`~ $ %`) `None` döner; onları mevcut
+/// belirsiz-yol kuralı (Ask) karşılar.
+fn vault_relation(path: &str, cwd: &str) -> VaultRel {
+    let roots = vault_roots();
+    if roots.is_empty() {
+        return VaultRel::None;
+    }
+    // Aygıt/verbatim önekteki `?` joker değildir.
+    let path = without_device_prefix(path);
+    let (head, wildcard) = match path.find(['*', '?']) {
+        Some(at) => (&path[..at], true),
+        None => (path, false),
+    };
+    let Some(resolved) = (if head.is_empty() { resolve(".", cwd) } else { resolve(head, cwd) }) else {
+        return VaultRel::None;
+    };
+    let mut rel = VaultRel::None;
+    for root in &roots {
+        if under(&resolved, root) {
+            return VaultRel::Inside;
+        }
+        let ancestor = if wildcard {
+            root.starts_with(resolved.as_str())
+        } else {
+            under(root, &resolved)
+        };
+        if ancestor {
+            rel = VaultRel::Ancestor;
+        }
+    }
+    rel
+}
+
+/// Kasaya doğrudan yol (yazma/silme/ham okuma) mi dokunuyor? `ancestor_too`: ata yol da sayılır
+/// (silme, özyinelemeli işlem).
+fn path_hits_vault(path: &str, cwd: &str, ancestor_too: bool) -> bool {
+    if mentions_vault(path) {
+        return true;
+    }
+    match vault_relation(path, cwd) {
+        VaultRel::Inside => true,
+        VaultRel::Ancestor => ancestor_too,
+        VaultRel::None => false,
+    }
+}
+
+/// Dışa açık: yol (kanonik ya da sözcüksel) kasanın içinde/eşi mi, ya da kasanın atası mı.
+pub fn path_is_vault_or_related(path: &Path) -> bool {
+    path_hits_vault(&path.to_string_lossy(), "", true)
+}
+
+/// Dışa açık: yol kasanın içinde ya da kendisi mi (ata hariç).
+pub fn path_is_inside_vault(path: &Path) -> bool {
+    path_hits_vault(&path.to_string_lossy(), "", false)
+}
+
+/// Tek argümandan yol adayları: kendisi, bitişik bayrak değeri (-Path:x, --opt=x, /opt:x),
+/// `anahtar=değer` sağ tarafı ve git `-Cx`.
+fn arg_candidates<'a>(arg: &'a str, program: &str) -> Vec<&'a str> {
+    let mut out = vec![arg];
+    if (arg.starts_with('-') || arg.starts_with('/'))
+        && let Some((_, value)) = arg.split_once([':', '='])
+        && !value.is_empty()
+    {
+        out.push(value);
+    }
+    if !arg.starts_with('-')
+        && let Some((_, value)) = arg.split_once('=')
+        && !value.is_empty()
+    {
+        out.push(value);
+    }
+    if program == "git" && arg.starts_with("-C") && arg.len() > 2 {
+        out.push(&arg[2..]);
+    }
+    out
+}
+
+/// `cd`/`Set-Location` hedefi: ilk bayrak olmayan aday (`-Path:x` / `-LiteralPath:x` dahil).
+fn cd_target(args: &[String]) -> Option<&str> {
+    args.iter()
+        .skip(1)
+        .flat_map(|a| arg_candidates(a, ""))
+        .find(|c| !c.starts_with('-') && !(c.len() == 2 && c.starts_with('/')))
+}
+
+fn git_dangerous_config(args: &[String]) -> bool {
+    if args.first().is_none_or(|a| executable(a) != "git") {
+        return false;
+    }
+    let mut dangerous = false;
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let value = if arg == "-c" || arg == "--config-env" {
+            iter.next().map(String::as_str)
+        } else if let Some(rest) = arg.strip_prefix("-c").filter(|r| !r.is_empty() && !r.starts_with('-')) {
+            Some(rest)
+        } else {
+            arg.strip_prefix("--config-env=")
+        };
+        if let Some(pair) = value {
+            let key = pair.split('=').next().unwrap_or("").to_lowercase();
+            dangerous |= matches!(
+                key.as_str(),
+                "core.worktree" | "core.pager" | "core.editor" | "core.sshcommand" | "core.fsmonitor"
+                    | "core.hookspath" | "core.askpass" | "diff.external" | "include.path" | "safe.directory"
+                    | "core.gitproxy" | "sequence.editor" | "gpg.program"
+            ) || key.ends_with(".textconv")
+                || (key.starts_with("filter.")
+                    && (key.ends_with(".clean") || key.ends_with(".smudge") || key.ends_with(".process")))
+                || key.ends_with(".command")
+                || key.starts_with("credential.")
+                || key.starts_with("alias.")
+                || key.starts_with("includeif.")
+                || key.starts_with("url.")
+                || key.starts_with("http.");
+        }
+    }
+    dangerous
+}
+
+/// Kanonikleştirme için: kabuk komutundaki (cd izlenerek) çözümlenebilir yol argümanları.
+/// Çıktı sözcüksel (küçük harf, `/`) mutlak yollardır; çağıran var olan en yakın atayı
+/// kanonikleştirip kasa denetimi yapar (symlink/junction/8.3 takma adları için).
+pub fn shell_path_candidates(command: &str, cwd: &Path) -> Vec<std::path::PathBuf> {
+    shell_path_candidates_flagged(command, cwd).into_iter().map(|(path, _)| path).collect()
+}
+
+/// [`shell_path_candidates`] + her adayın ata-duyarlı (yıkıcı/özyinelemeli bileşen) olup olmadığı.
+pub fn shell_path_candidates_flagged(command: &str, cwd: &Path) -> Vec<(std::path::PathBuf, bool)> {
+    let parsed = parse(command);
+    let mut out: Vec<(std::path::PathBuf, bool)> = Vec::new();
+    let mut cur: Option<String> = resolve(&cwd.to_string_lossy(), "");
+    for args in &parsed.commands {
+        let Some(first) = args.first() else { continue };
+        let dir = cur.clone();
+        let sensitive = args
+            .first()
+            .is_some_and(|first| {
+                let program = executable(first);
+                is_mutator(&program, args) || is_recursive_reader(&program, args)
+            });
+        let push = |text: &str, out: &mut Vec<(std::path::PathBuf, bool)>, sens: bool| {
+            let head = text.split(['*', '?']).next().unwrap_or("");
+            let head = if head.is_empty() { "." } else { head };
+            if let Some(dir) = &dir
+                && let Some(resolved) = resolve(head, dir)
+            {
+                out.push((std::path::PathBuf::from(resolved), sens));
+            }
+        };
+        if changes_working_directory(args) {
+            if let Some(target) = cd_target(args) {
+                push(target, &mut out, false);
+                cur = dir.as_deref().and_then(|d| resolve(target, d));
+            } else {
+                cur = None;
+            }
+            continue;
+        }
+        let program = executable(first);
+        let mut explicit = false;
+        for arg in args.iter().skip(1) {
+            for candidate in arg_candidates(arg, &program) {
+                if candidate.starts_with('-') {
+                    continue;
+                }
+                if candidate.len() == 2 && candidate.starts_with('/') {
+                    continue;
+                }
+                explicit = true;
+                push(candidate, &mut out, sensitive);
+            }
+        }
+        // Açık yol yoksa komut cwd üzerinde çalışır.
+        if !explicit {
+            push(".", &mut out, sensitive);
+        }
+    }
+    out
+}
+
+/// Kanonikleştirme için: araç girdisindeki yol-benzeri anahtarların çözümlenebilir değerleri.
+/// Araç girdisindeki kabuk komutu alanları (`command`/`cmd`/`script`/`args`; dize ya da dize dizisi).
+pub fn tool_shell_commands(input: &Value) -> Vec<String> {
+    fn walk(value: &Value, out: &mut Vec<String>) {
+        if let Value::Object(map) = value {
+            for (key, v) in map {
+                if matches!(key.to_ascii_lowercase().as_str(), "command" | "cmd" | "script" | "args") {
+                    match v {
+                        Value::String(text) => out.push(text.clone()),
+                        Value::Array(items) => {
+                            let parts: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+                            if !parts.is_empty() {
+                                out.push(parts.join(" "));
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    walk(v, out);
+                }
+            }
+        } else if let Value::Array(items) = value {
+            items.iter().for_each(|v| walk(v, out));
+        }
+    }
+    let mut out = Vec::new();
+    walk(input, &mut out);
+    out
+}
+
+/// Aracın özyinelemeli/yıkıcı doğası (kasa atası kanonik hedefi için).
+pub fn tool_is_recursive(tool: &str) -> bool {
+    let name = tool.to_ascii_lowercase();
+    matches!(name.as_str(), "grep" | "glob" | "search" | "find") || name_is_destructive(&name)
+}
+
+/// Kabuk komutundaki herhangi bir bileşen yıkıcı ya da özyinelemeli mi (ata hedefi için).
+pub fn shell_is_recursive_or_destructive(command: &str) -> bool {
+    parse(command).commands.iter().any(|args| {
+        args.first().is_some_and(|first| {
+            let program = executable(first);
+            is_mutator(&program, args) || is_recursive_reader(&program, args)
+        })
+    })
+}
+
+pub fn tool_path_candidates(input: &Value, base: &Path) -> Vec<std::path::PathBuf> {
+    fn walk(value: &Value, base: &str, pathlike: bool, out: &mut Vec<std::path::PathBuf>) {
+        match value {
+            Value::String(text) if pathlike => {
+                let head = text.split(['*', '?']).next().unwrap_or("");
+                if let Some(resolved) = resolve(if head.is_empty() { "." } else { head }, base) {
+                    out.push(std::path::PathBuf::from(resolved));
+                }
+            }
+            Value::Array(values) => values.iter().for_each(|v| walk(v, base, pathlike, out)),
+            Value::Object(map) => map.iter().for_each(|(k, v)| {
+                // Kabuk alanları komut olarak ayrıca çözülür; tek yol sayılmaz.
+                if !matches!(k.to_ascii_lowercase().as_str(), "command" | "cmd" | "script" | "args") {
+                    walk(v, base, path_like_key(k), out);
+                }
+            }),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(input, &base.to_string_lossy(), true, &mut out);
+    for command in tool_shell_commands(input) {
+        out.extend(shell_path_candidates(&command, base));
+    }
+    out
+}
+
+fn name_is_destructive(name: &str) -> bool {
+    is_delete(name) || name.contains("delete") || name.contains("remove") || name.contains("move")
+}
+
+/// Araç girdisinde yol/komut taşıyan anahtarlar. İçerik alanları (`content`, `new_string`, `text`,
+/// `message` ...) taranmaz: kasa yolunu anan bir not/README yazmak Deny sebebi değildir.
+fn path_like_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "file_path" | "path" | "paths" | "notebook_path" | "cwd" | "directory" | "dir" | "destination"
+            | "dest" | "source" | "src" | "target" | "files" | "file" | "pattern" | "glob" | "command"
+            | "cmd" | "script" | "filepath" | "folder" | "root" | "workdir" | "working_directory"
+    )
+}
+
+fn value_hits_vault(value: &Value, cwd: &str, ancestor_too: bool) -> bool {
+    fn walk(value: &Value, cwd: &str, ancestor_too: bool, pathlike: bool) -> bool {
+        match value {
+            Value::String(text) => pathlike && path_hits_vault(text, cwd, ancestor_too),
+            Value::Array(values) => values.iter().any(|v| walk(v, cwd, ancestor_too, pathlike)),
+            Value::Object(map) => map.iter().any(|(k, v)| walk(v, cwd, ancestor_too, path_like_key(k))),
+            _ => false,
+        }
+    }
+    // Üst düzey dize (nesne olmayan girdi) yol sayılır.
+    walk(value, cwd, ancestor_too, true)
+}
+
+/// `memory_search`: yalnız `query` (metin <= 256 karakter) + isteğe bağlı sayısal `limit`/`budget`.
+/// `memory_get`: yalnız UUID `id` + isteğe bağlı sayısal `budget`.
+fn memory_tool_shape_ok(tool: &str, input: &Value) -> bool {
+    let Some(map) = input.as_object() else { return false };
+    let numeric = |key: &str| map.get(key).is_none_or(Value::is_number);
+    if tool.ends_with("memory_search") {
+        map.keys().all(|k| matches!(k.as_str(), "query" | "limit" | "budget"))
+            && map.get("query").and_then(Value::as_str).is_some_and(|q| {
+                !q.is_empty() && q.chars().count() <= 256 && !q.contains('\0')
+            })
+            && numeric("limit")
+            && numeric("budget")
+    } else {
+        map.keys().all(|k| matches!(k.as_str(), "id" | "budget"))
+            && map.get("id").and_then(Value::as_str).is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            && numeric("budget")
+    }
+}
+
+fn is_mutator(program: &str, args: &[String]) -> bool {
+    if matches!(
+        program,
+        "rm" | "del" | "erase" | "rd" | "rmdir" | "remove-item" | "ri" | "move" | "mv" | "move-item"
+            | "mi" | "ren" | "rename" | "rename-item" | "rni" | "set-content" | "sc" | "add-content"
+            | "ac" | "out-file" | "clear-content" | "new-item" | "ni" | "tee" | "tee-object" | "attrib"
+            | "icacls" | "takeown" | "fsutil" | "truncate" | "mkdir" | "md" | "robocopy" | "xcopy"
+            | "mklink" | "ln" | "cipher" | "format"
+    ) {
+        return true;
+    }
+    if program == "git" {
+        return args.iter().skip(1).any(|arg| {
+            matches!(
+                arg.to_lowercase().as_str(),
+                "clean" | "checkout" | "reset" | "restore" | "rm" | "mv" | "stash" | "switch" | "apply"
+                    | "pull" | "merge" | "rebase" | "cherry-pick" | "revert" | "commit" | "add"
+                    | "init" | "clone" | "submodule" | "worktree" | "gc" | "prune" | "am" | "fetch"
+            )
+        });
+    }
+    false
+}
+
+fn is_recursive_reader(program: &str, args: &[String]) -> bool {
+    let reads = reads_content_or_recurses(args);
+    if !reads && !matches!(program, "tree" | "head" | "tail") {
+        return false;
+    }
+    if matches!(program, "tree" | "rg" | "find" | "robocopy" | "xcopy") {
+        return true;
+    }
+    args.iter().skip(1).any(|arg| {
+        let lower = arg.to_lowercase();
+        matches!(lower.as_str(), "/s" | "/e" | "/mir" | "-r" | "-recurse" | "-recursive" | "--recursive" | "-rf" | "-fr")
+            || lower.starts_with("-recurse")
+            || (lower.starts_with("-r") && lower.len() <= 4 && lower.chars().skip(1).all(|c| c.is_ascii_alphabetic()))
+            || lower.contains("**")
+    })
+}
+
+enum VaultVerdict {
+    Clear,
+    Deny,
+    /// Dizin değişimi çözümlenemedi ve göreli yol var: Allow olamaz.
+    Unknown,
+}
+
+/// Komut zincirini cwd değişimini izleyerek tarar. Kasa içine/atasına dokunan yıkıcı ya da
+/// özyinelemeli komut `Deny`; bağlantı oluşturma kasaya/atasına hedeflenirse `Deny`.
+fn vault_shell_verdict(raw: &str, commands: &[Vec<String>], cwd0: &str) -> VaultVerdict {
+    if vault_roots().is_empty() {
+        return VaultVerdict::Clear;
+    }
+    if mentions_vault(raw) || mentions_vault(cwd0) {
+        return VaultVerdict::Deny;
+    }
+    if vault_relation(cwd0, "") == VaultRel::Inside {
+        return VaultVerdict::Deny;
+    }
+    let mut cwd: Option<String> = Some(cwd0.to_string());
+    let mut verdict = VaultVerdict::Clear;
+    for args in commands {
+        let Some(first) = args.first() else { continue };
+        let program = executable(first);
+        if changes_working_directory(args) {
+            let target = cd_target(args);
+            let dynamic = matches!(program.as_str(), "invoke-expression" | "iex" | "pop-location" | "popd")
+                || !matches!(program.as_str(), "cd" | "chdir" | "set-location" | "sl" | "push-location" | "pushd");
+            cwd = match (target, cwd.as_deref(), dynamic) {
+                (Some(t), Some(c), false) => {
+                    if path_hits_vault(t, c, false) {
+                        return VaultVerdict::Deny;
+                    }
+                    resolve(t, c)
+                }
+                _ => None,
+            };
+            continue;
+        }
+        let Some(cur) = cwd.clone() else {
+            // Bilinmeyen cwd: göreli yol argümanı olan komut Allow olamaz.
+            if args.iter().skip(1).any(|a| {
+                !a.starts_with('-') && matches!(classified_path(a), Some((PathKind::Relative, _)))
+            }) && (is_mutator(&program, args) || reads_content_or_recurses(args))
+            {
+                verdict = VaultVerdict::Unknown;
+            }
+            continue;
+        };
+        let destructive = is_mutator(&program, args);
+        let recursive = is_recursive_reader(&program, args);
+        let links = creates_link(args);
+        let mut explicit = false;
+        for arg in args.iter().skip(1) {
+            // Bitişik biçimler (-Path:x, --opt=x, /opt:x, git -Cx) bayrak + değer olarak ayrılır.
+            let candidates = arg_candidates(arg, &program);
+            for candidate in candidates {
+                if candidate.starts_with('-') && !candidate.contains(['/', '\\']) {
+                    continue;
+                }
+                if mentions_vault(candidate) {
+                    return VaultVerdict::Deny;
+                }
+                let rel = vault_relation(candidate, &cur);
+                match rel {
+                    VaultRel::Inside => return VaultVerdict::Deny,
+                    VaultRel::Ancestor if destructive || recursive || links => return VaultVerdict::Deny,
+                    _ => {}
+                }
+                if !candidate.starts_with('-') && !matches!(candidate, "/s" | "/e" | "/b" | "/a" | "/y" | "/i" | "/q" | "/f") {
+                    explicit = true;
+                }
+            }
+        }
+        // Açık yol yoksa (ya da yalnız joker/nokta) komut cwd üzerinde çalışır.
+        if (destructive || recursive) && (!explicit || args.iter().skip(1).any(|a| a.contains(['*', '?']))) {
+            match vault_relation(&cur, "") {
+                VaultRel::Inside => return VaultVerdict::Deny,
+                VaultRel::Ancestor => return VaultVerdict::Deny,
+                VaultRel::None => {}
+            }
+        }
+    }
+    verdict
+}
+
 fn protected_runtime_path(path: &str, cwd: &str) -> bool {
     let Some(resolved) = resolve(path, cwd) else {
         return false;
@@ -688,8 +1258,34 @@ fn evaluate_tool(tool: &str, input: &Value, cfg: &PolicyConfig, ctx: &PolicyCont
             _ => false,
         }
     }
+    // Harness hafıza aracı: tam ad + sıkı girdi şekli -> doğrudan Allow (sorgu metni kabuk metni
+    // değildir, taranmaz). Şekil bozuksa Deny.
+    if tool == "mcp__ultron_memory__memory_search" || tool == "mcp__ultron_memory__memory_get" {
+        return if memory_tool_shape_ok(tool, input) {
+            Decision::Allow
+        } else {
+            denied()
+        };
+    }
     if forbidden(tool) || bypass(&input.to_string()) || has_denied(input) {
         return denied();
+    }
+    // Kabuk komutu taşıyan her alan (command/cmd/script/args) aynı kabuk değerlendirmesinden geçer;
+    // en kısıtlayıcı karar (Deny > Ask) döner.
+    let mut shell_ask = None;
+    for command in tool_shell_commands(input) {
+        match evaluate_shell(&command, base(ctx), cfg, ctx) {
+            deny @ Decision::Deny { .. } => return deny,
+            ask @ Decision::Ask { .. } if shell_ask.is_none() => shell_ask = Some(ask),
+            _ => {}
+        }
+    }
+    if let Some(ask) = shell_ask {
+        return ask;
+    }
+    // Kasa: araç girdisindeki herhangi bir yol/dize kasaya dokunuyorsa koşulsuz Deny.
+    if value_hits_vault(input, &base(ctx).to_string_lossy(), name_is_destructive(&tool.to_lowercase())) {
+        return vault_denied();
     }
     let name = tool.to_lowercase();
     if name.contains("link") || name.contains("junction") {

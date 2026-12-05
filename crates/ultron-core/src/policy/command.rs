@@ -84,6 +84,10 @@ pub(super) struct Parsed {
     // İç kurallarda Git'in -D/-d ayrımı için özgün harfler korunur.
     pub commands: Vec<Vec<String>>,
     pub uncertain: bool,
+    /// Komutlar çözümlendi (özgün risk kategorisi korunur) ama Allow'a bırakılamaz.
+    pub never_allow: bool,
+    /// Yük ayrıştırma kipi (0 varsayılan, 1 cmd, 2 posix); yalnız expand sırasında geçerli.
+    pub mode: u8,
 }
 
 /// Sarmalayıcıları ve zincirleri açar; bağımsız değişken sınırlarını korur.
@@ -150,6 +154,8 @@ pub(super) fn path_arguments(args: &[String]) -> Vec<&str> {
     let mut literal_paths = false;
     let mut expect_path = false;
     let mut skip_value = false;
+    // `git -c k=v`, `cargo --config k=v`, `-Z k=v`: değer yol olabilir (sepre taşıyorsa eklenir).
+    let mut cfg_value = false;
     let mut paths = Vec::new();
     for arg in args.iter().skip(1) {
         if expect_path {
@@ -159,6 +165,13 @@ pub(super) fn path_arguments(args: &[String]) -> Vec<&str> {
         }
         if skip_value {
             skip_value = false;
+            if cfg_value {
+                cfg_value = false;
+                let value = arg.split_once('=').map_or(arg.as_str(), |(_, v)| v);
+                if value.contains(['/', '\\']) {
+                    paths.push(value);
+                }
+            }
             continue;
         }
         if arg == "--" {
@@ -200,9 +213,24 @@ pub(super) fn path_arguments(args: &[String]) -> Vec<&str> {
                 paths.push(&arg[2..]);
             } else if git && matches!(lower.as_str(), "-c" | "--namespace" | "--config-env") {
                 skip_value = value.is_none();
-            } else if !build_tool
-                && !git
-                && let Some(value) = value
+                cfg_value = skip_value && lower == "-c";
+                if let Some(value) = value {
+                    let value = value.split_once('=').map_or(value, |(_, v)| v);
+                    if value.contains(['/', '\\']) {
+                        paths.push(value);
+                    }
+                }
+            } else if build_tool && matches!(lower.as_str(), "--config" | "-z") {
+                skip_value = value.is_none();
+                cfg_value = skip_value;
+                if let Some(value) = value {
+                    let value = value.split_once('=').map_or(value, |(_, v)| v);
+                    if value.contains(['/', '\\']) {
+                        paths.push(value);
+                    }
+                }
+            } else if let Some(value) = value
+                && ((!build_tool && !git) || value.contains(['/', '\\']))
             {
                 paths.push(value);
             }
@@ -250,13 +278,22 @@ pub(super) fn parse(command: &str) -> Parsed {
     parsed
 }
 
+/// Yükü hedef kabuğun kurallarıyla ayrıştırır (1 cmd, 2 posix).
+fn expand_script_in(script: &str, depth: usize, parsed: &mut Parsed, mode: u8) {
+    let saved = parsed.mode;
+    parsed.mode = mode;
+    expand_script(script, depth, parsed);
+    parsed.mode = saved;
+}
+
 fn expand_script(script: &str, depth: usize, parsed: &mut Parsed) {
     if depth > MAX_DEPTH || script.len() > MAX_COMMAND_BYTES {
         parsed.uncertain = true;
         return;
     }
-    let (commands, uncertain) = tokenize(script);
+    let (commands, uncertain, never_allow) = tokenize(script, parsed.mode);
     parsed.uncertain |= uncertain;
+    parsed.never_allow |= never_allow;
     for args in commands {
         expand_args(args, depth, parsed);
     }
@@ -270,13 +307,28 @@ fn expand_args(mut args: Vec<String>, depth: usize, parsed: &mut Parsed) {
         parsed.uncertain = true;
         return;
     }
-    // PowerShell çağrı işleci ve POSIX exec, komutun güvenlik sınıfını değiştirmez.
+    // PowerShell çağrı işleci ve POSIX exec: çalıştırılan hedef yeniden çözümlenir ama belirsizlik
+    // (dinamik hedef) işaretlenir; asla yalnızca Allow'a bırakılmaz.
     if args[0] == "&" || args[0].eq_ignore_ascii_case("exec") {
         args.remove(0);
+        parsed.uncertain = true;
         expand_args(args, depth + 1, parsed);
         return;
     }
     let program = executable(&args[0]);
+    // Argümanları kabuk içinde yeniden ayrıştırılan/çalıştıran sarmalayıcılar: hedef güvenle
+    // modellenemez; komut yine ayrı bir bileşen olarak değerlendirilir ama belirsiz sayılır.
+    if matches!(
+        program.as_str(),
+        "start-process" | "saps" | "start" | "invoke-expression" | "iex" | "invoke-command" | "icm"
+            | "invoke-item" | "ii" | "call" | "eval" | "xargs" | "nohup" | "sudo" | "runas" | "."
+            | "source" | "start-job" | "sajb" | "start-threadjob" | "wsl" | "env" | "command" | "time"
+            | "timeout" | "builtin" | "setsid" | "stdbuf" | "chroot" | "doas" | "busybox"
+    ) || args[0].contains(['%', '$'])
+    {
+        // Dot-source, iş/alt-kabuk başlatıcıları ve komut konumunda değişken: hedef modellenemez.
+        parsed.uncertain = true;
+    }
     if matches!(
         program.as_str(),
         "cmd" | "powershell" | "pwsh" | "bash" | "sh"
@@ -285,19 +337,48 @@ fn expand_args(mut args: Vec<String>, depth: usize, parsed: &mut Parsed) {
             let arg = arg.to_ascii_lowercase();
             match program.as_str() {
                 "cmd" => matches!(arg.as_str(), "/c" | "/k"),
-                "bash" | "sh" => arg == "-c" || (arg.starts_with('-') && arg[1..].contains('c')),
+                // Yalnız tek tireli (birleşik) kısa bayraklar `c` içerebilir; `--norc` -c değildir.
+                "bash" | "sh" => {
+                    arg == "-c" || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('c'))
+                }
                 _ => matches!(
                     arg.as_str(),
                     "-c" | "-command" | "-e" | "-ec" | "-enc" | "-encodedcommand"
                 ),
             }
         });
+        // Bayrak öncesi argümanlar asla sessizce atılmaz: bilinen zararsız seçenekler dışında
+        // (çalışma dizini, -File, betik yolu, -ExecutionPolicy ...) belirsiz sayılır.
+        if let Some((index, _)) = switch {
+            let harmless = |arg: &str| {
+                let lower = arg.to_ascii_lowercase();
+                match program.as_str() {
+                    "cmd" => matches!(lower.as_str(), "/d" | "/s" | "/q" | "/a" | "/u"),
+                    "bash" | "sh" => matches!(
+                        lower.as_str(),
+                        "-l" | "--login" | "--norc" | "--noprofile" | "--posix" | "-e" | "-u" | "-x" | "-f"
+                    ),
+                    _ => matches!(
+                        lower.as_str(),
+                        "-nologo" | "-noprofile" | "-nop" | "-noninteractive" | "-noni" | "-mta" | "-sta"
+                    ),
+                }
+            };
+            if args[1..index].iter().any(|arg| !harmless(arg)) {
+                parsed.uncertain = true;
+                expand_args(args[1..index].to_vec(), depth + 1, parsed);
+            }
+        }
         if let Some((index, flag)) = switch {
             let encoded = matches!(
                 flag.to_ascii_lowercase().as_str(),
                 "-e" | "-ec" | "-enc" | "-encodedcommand"
             );
             let payload = &args[index + 1..];
+            // cmd /k kabuğu açık bırakır; kodlanmış komut belirsizdir (Ask, asla Allow).
+            if encoded || (program == "cmd" && flag.eq_ignore_ascii_case("/k")) {
+                parsed.never_allow = true;
+            }
             if encoded {
                 if payload.len() == 1
                     && let Some(script) = decode_powershell(&payload[0])
@@ -307,12 +388,38 @@ fn expand_args(mut args: Vec<String>, depth: usize, parsed: &mut Parsed) {
                 }
                 parsed.uncertain = true;
             } else if let Some(script) = payload.first() {
-                if payload.len() == 1 || matches!(program.as_str(), "bash" | "sh") {
-                    expand_script(script, depth + 1, parsed);
+                if matches!(program.as_str(), "bash" | "sh") && payload.len() > 1 {
+                    // `bash -c 'script' _ arg1 ...`: konumsal parametreler betikte kullanılır.
+                    parsed.uncertain = true;
+                    expand_script_in(script, depth + 1, parsed, 2);
+                    expand_args(payload[1..].to_vec(), depth + 1, parsed);
+                } else if payload.len() == 1 || matches!(program.as_str(), "bash" | "sh") {
+                    expand_script_in(script, depth + 1, parsed, if program == "cmd" { 1 } else if program == "bash" || program == "sh" { 2 } else { 0 });
+                } else if {
+                    // Kabuk argümanları boşlukla birleştirip yeniden ayrıştırır: birleşik metnin
+                    // belirteç yapısı argüman listesinden farklıysa güvenilmez.
+                    let (joined, unc, _) = tokenize(&payload.join(" "), 0);
+                    unc || joined.len() != 1 || joined[0] != payload
+                } || payload.iter().any(|arg| {
+                    arg.is_empty()
+                        || arg.contains(|ch: char| {
+                            ch.is_whitespace()
+                                || matches!(
+                                    ch,
+                                    ';' | '|' | '&' | '<' | '>' | '(' | ')' | '$' | '{' | '}' | '`' | '\'' | '"'
+                                        | '^' | '%' | ',' | '@'
+                                )
+                        })
+                }) {
+                    // Kabuk argümanları boşlukla birleştirip yeniden ayrıştırır: tırnaklı ayırıcı
+                    // taşıyan argümanlar yeni komutlar olabilir. Birleşik metin de çözümlenir.
+                    parsed.uncertain = true;
+                    expand_script_in(&payload.join(" "), depth + 1, parsed, if program == "cmd" { 1 } else { 0 });
+                    expand_args(payload.to_vec(), depth + 1, parsed);
                 } else if script.contains(char::is_whitespace) {
                     // cmd/PowerShell vararg semantiği tam çözülemiyorsa izin verme.
                     parsed.uncertain = true;
-                    expand_script(script, depth + 1, parsed);
+                    expand_script_in(script, depth + 1, parsed, if program == "cmd" { 1 } else { 0 });
                     expand_args(payload[1..].to_vec(), depth + 1, parsed);
                 } else {
                     expand_args(payload.to_vec(), depth + 1, parsed);
@@ -329,30 +436,47 @@ fn expand_args(mut args: Vec<String>, depth: usize, parsed: &mut Parsed) {
     parsed.commands.push(args);
 }
 
-fn tokenize(script: &str) -> (Vec<Vec<String>>, bool) {
+/// `mode`: 0 varsayılan, 1 cmd (yalnız çift tırnak), 2 posix (her ters eğik çizgi güvenilmez).
+fn tokenize(script: &str, mode: u8) -> (Vec<Vec<String>>, bool, bool) {
     let mut commands = Vec::new();
     let mut args = Vec::new();
     let mut token = String::new();
     let mut started = false;
     let mut quote = None;
     let mut uncertain = false;
+    // Kabuğa göre farklı yorumlanan kaçışlar: belirteçler değerlendirilir ama Allow olamaz.
+    let mut never_allow = mode == 2 && script.contains(BSLASH);
+    if mode == 1 && script.contains(['\'', '^', '%', '!']) {
+        uncertain = true;
+    }
     let mut chars = script.chars().peekable();
     while let Some(ch) = chars.next() {
         if quote == Some('\'') {
             if ch == '\'' {
                 if chars.peek() == Some(&'\'') {
-                    // PowerShell tek tırnak kaçışı.
+                    // PowerShell tek tırnak kaçışı; Git Bash'te çift tırnak tırnağı kapatıp açar
+                    // (c-tırnak-tırnak-tırnak-tırnak-d -> cd). Yorum kabuğa göre değiştiğinden belirsiz.
+                    uncertain = true;
                     chars.next();
                     token.push('\'');
                 } else {
                     quote = None;
+                    if chars.peek().is_some_and(|n| !n.is_whitespace() && !matches!(n, ';' | '|' | '&' | '<' | '>')) {
+                        never_allow = true;
+                    }
                 }
             } else {
                 token.push(ch);
             }
             continue;
         }
+        if mode == 1 && ch == '\'' && quote.is_none() {
+            token.push(ch);
+            started = true;
+            continue;
+        }
         if matches!(ch, '`' | '^') {
+            never_allow = true;
             started = true;
             match chars.next() {
                 Some('\r') if chars.peek() == Some(&'\n') => {
@@ -364,11 +488,21 @@ fn tokenize(script: &str) -> (Vec<Vec<String>>, bool) {
             }
             continue;
         }
+        if ch == BSLASH && matches!(chars.peek(), Some('\n' | '\r')) {
+            // Satır devamı: kabuğa göre yorum değişir.
+            never_allow = true;
+            chars.next();
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            continue;
+        }
         if ch == '\\'
             && chars
                 .peek()
                 .is_some_and(|next| matches!(next, '"' | '\'' | ' ' | ';' | '|' | '&'))
         {
+            never_allow = true;
             token.push(chars.next().expect("peek ile doğrulandı"));
             started = true;
             continue;
@@ -376,6 +510,9 @@ fn tokenize(script: &str) -> (Vec<Vec<String>>, bool) {
         if quote == Some('"') {
             if ch == '"' {
                 quote = None;
+                if chars.peek().is_some_and(|n| !n.is_whitespace() && !matches!(n, ';' | '|' | '&' | '<' | '>')) {
+                    never_allow = true;
+                }
             } else {
                 if ch == '$' {
                     uncertain = true;
@@ -386,6 +523,10 @@ fn tokenize(script: &str) -> (Vec<Vec<String>>, bool) {
         }
         match ch {
             '\'' | '"' => {
+                // Belirteç ortasında açılan tırnak (c"a"t) kabuğa göre farklı birleşir.
+                if started && !token.is_empty() {
+                    never_allow = true;
+                }
                 quote = Some(ch);
                 started = true;
             }
@@ -399,7 +540,8 @@ fn tokenize(script: &str) -> (Vec<Vec<String>>, bool) {
                     chars.next();
                 }
                 if ch == '&' && !double && args.is_empty() {
-                    // & 'Remove-Item' x: PowerShell çağrı işleci.
+                    // & 'Remove-Item' x: PowerShell çağrı işleci; hedef dinamik olabilir (belirsiz).
+                    uncertain = true;
                     continue;
                 }
                 if !args.is_empty() {
@@ -441,7 +583,38 @@ fn tokenize(script: &str) -> (Vec<Vec<String>>, bool) {
     if !args.is_empty() {
         commands.push(args);
     }
-    (commands, uncertain)
+    // Ters eğik çizgi taşıyan her belirteç düz Windows yolu olmalı; aksi halde kabuğa göre kaçıştır.
+    if !never_allow
+        && commands
+            .iter()
+            .flatten()
+            .any(|token| token.contains(BSLASH) && !plain_backslash_path(token))
+    {
+        never_allow = true;
+    }
+    (commands, uncertain, never_allow)
+}
+
+const BSLASH: char = (92u8) as char;
+
+/// Sürücülü ya da yalnız `[A-Za-z0-9._/-]` ve ters eğik çizgi içeren göreli yol.
+fn plain_backslash_path(token: &str) -> bool {
+    // Aygıt/verbatim önek (iki ters eğik çizgi + `?` ya da `.` + ters eğik çizgi) yol sözdiziminin parçasıdır.
+    let token = {
+        let b = token.as_bytes();
+        let sep = |x: u8| x == b'/' || x == BSLASH as u8;
+        if b.len() >= 4 && sep(b[0]) && sep(b[1]) && matches!(b[2], b'?' | b'.') && sep(b[3]) {
+            &token[4..]
+        } else {
+            token
+        }
+    };
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | BSLASH);
+    let bytes = token.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return token[2..].chars().all(|c| plain(c) || c == ' ');
+    }
+    token.chars().all(plain)
 }
 
 /// Strict Base64 + UTF-16LE. Hatalı dolgu, tek bayt ve bozuk surrogate reddedilir.

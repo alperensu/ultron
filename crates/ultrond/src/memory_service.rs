@@ -102,6 +102,8 @@ struct Inner {
     vault: Vault,
     trash: Trash,
     telegram_user_id: Option<i64>,
+    /// Canlı izinli kullanıcı listesi (varsa statik `telegram_user_id` yerine geçer).
+    live_allow: std::sync::OnceLock<std::sync::Arc<std::sync::RwLock<ultron_core::config::TelegramConfig>>>,
     write_lock: Mutex<()>,
 }
 
@@ -113,9 +115,20 @@ impl MemoryService {
                 vault: config.vault,
                 trash: config.trash,
                 telegram_user_id: config.telegram_user_id,
+                live_allow: std::sync::OnceLock::new(),
                 write_lock: Mutex::new(()),
             }),
         }
+    }
+
+    /// Telegram izinli kullanıcı listesini canlı ayara bağlar: kaldırılan kullanıcı hemen reddedilir.
+    #[must_use]
+    pub fn with_live_telegram(
+        self,
+        settings: std::sync::Arc<std::sync::RwLock<ultron_core::config::TelegramConfig>>,
+    ) -> Self {
+        let _ = self.inner.live_allow.set(settings);
+        self
     }
 
     /// Açılışta bir kez çağrılır: yarım işlemleri ve yarım temp dosyalarını uzlaştırır. Hatalı
@@ -350,12 +363,6 @@ impl Inner {
         Ok(has(from)? && has(to)?)
     }
 
-    /// Turun sohbetinin proje adı. DB hatası "projesiz" sayılmaz; gerçek hata döner.
-    fn project_scope_of_chat(&self, chat_id: &str) -> Result<Option<String>, MemoryError> {
-        let Some(chat) = self.db.get_chat(chat_id).map_err(|e| map_anyhow(&e))? else { return Ok(None) };
-        let Some(pid) = chat.project_id.as_deref() else { return Ok(None) };
-        Ok(self.db.get_project(pid).map_err(|e| map_anyhow(&e))?.map(|p| p.name))
-    }
 }
 
 // -------------------------------------------------------------------------------------------
@@ -1887,11 +1894,22 @@ impl MemoryApplication for MemoryService {
         })
     }
 
-    fn shadow_report(&self, _since_days: Option<u32>) -> BoxFuture<'_, Result<ShadowReport, MemoryError>> {
-        // Gölge puan verisi Task 7/8 sahipliğindedir; burada sahte rapor üretilmez.
+    fn shadow_report(
+        &self,
+        since_days: Option<u32>,
+        from: Option<String>,
+        to: Option<String>,
+    ) -> BoxFuture<'_, Result<ShadowReport, MemoryError>> {
         Box::pin(async move {
             authorize(MemoryCaller::Desktop, MemoryOp::ShadowReport)?;
-            Err(MemoryError::NotImplemented)
+            let db = self.inner.db.clone();
+            tokio::task::spawn_blocking(move || {
+                ultron_core::shadow_report::report_from_db(&db, since_days, from.as_deref(), to.as_deref(), Utc::now())
+            })
+            .await
+            .map_err(|_| MemoryError::Unavailable)?
+            // Pencere ayrıştırma hatası da güvenli genel hata olarak döner (ham metin yok).
+            .map_err(|_| MemoryError::InvalidRequest)
         })
     }
 }
@@ -1934,9 +1952,13 @@ fn telegram_safe_suggestion(s: MemorySuggestion) -> MemorySuggestion {
 
 impl MemoryService {
     fn check_telegram(&self, user_id: i64) -> Result<(), MemoryError> {
-        match self.inner.telegram_user_id {
-            Some(allowed) if allowed == user_id => Ok(()),
-            _ => Err(MemoryError::Unauthorized(ultron_core::memory::AuthzDenied::NotAllowed)),
+        let allowed = match self.inner.live_allow.get() {
+            Some(settings) => settings.read().is_ok_and(|cfg| user_id > 0 && cfg.allowed_user_ids.contains(&user_id)),
+            None => self.inner.telegram_user_id == Some(user_id),
+        };
+        match allowed {
+            true => Ok(()),
+            false => Err(MemoryError::Unauthorized(ultron_core::memory::AuthzDenied::NotAllowed)),
         }
     }
 }
@@ -2043,7 +2065,7 @@ impl MemoryToolPort for MemoryService {
             let limit = limit.unwrap_or(ENGINE_DEFAULT_LIMIT) as usize;
             self.blocking(move |s| {
                 // Proje kapsamı istekten değil, turun sohbetinden daemon tarafından çözülür.
-                let scope = s.project_scope_of_chat(&grant.chat_id)?;
+                let scope = grant.project.clone();
                 // Aynı getirme hattı (retrieval): temizleme, bütçe ve çit; motor kitlesi zorunlu.
                 let ctx = ultron_core::memory::retrieval::retrieve_engine(
                     &s.db,
@@ -2066,7 +2088,7 @@ impl MemoryToolPort for MemoryService {
             let audience = authorize(MemoryCaller::Engine { live_turn_token: grant.is_some() }, MemoryOp::Get)?;
             let grant = grant.ok_or(MemoryError::Unauthorized(ultron_core::memory::AuthzDenied::TokenRequired))?;
             self.blocking(move |s| {
-                let scope = s.project_scope_of_chat(&grant.chat_id)?;
+                let scope = grant.project.clone();
                 // Kitle ve proje SQL'de uygulanır; varlık sızmaz: görünmüyorsa NotFound.
                 let detail = s
                     .db

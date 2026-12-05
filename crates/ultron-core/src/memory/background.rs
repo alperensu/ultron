@@ -175,11 +175,18 @@ pub struct MemoryWorkerHandle {
 
 impl MemoryWorkerHandle {
     /// İşçileri iptal eder ve bekler; yarım iş deneme hakkı harcanmadan kuyruğa döner.
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
         self.cancel.cancel();
-        for task in self.tasks {
+        for task in std::mem::take(&mut self.tasks) {
             let _ = task.await;
         }
+    }
+}
+
+impl Drop for MemoryWorkerHandle {
+    /// Başlatma hatası gibi `shutdown` çağrılmayan yollarda işçiler sızmaz.
+    fn drop(&mut self) {
+        self.cancel.cancel();
     }
 }
 

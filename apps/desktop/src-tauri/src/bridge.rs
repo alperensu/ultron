@@ -103,6 +103,12 @@ impl Bridge {
                     | Request::TrashPurge { .. } | Request::GetPolicyConfig | Request::SetPolicyConfig { .. }
                     | Request::SetTelegramSettings { .. } | Request::TelegramTest
                     | Request::DesktopHeartbeat { .. }
+                    | Request::UpdateChat { project_id: Some(_), .. }
+                    | Request::MemoryList { .. } | Request::MemoryGet { .. }
+                    | Request::MemorySearch { .. } | Request::MemoryCapture(_)
+                    | Request::MemoryUpdate(_) | Request::MemoryDelete { .. }
+                    | Request::MemorySuggestions { .. } | Request::MemoryResolveSuggestion { .. }
+                    | Request::MemoryRefresh { .. } | Request::ApprovalsShadowReport { .. }
             )
         {
             // Sır yalnız Rust köprüsünde kalır; normal bağlantıya veya motor ortamına taşınmaz.
@@ -156,7 +162,20 @@ impl Bridge {
     /// Akış başlatan isteklerin (Send) ilk yanıtı için yeni bağlantı; ardından bağlantı bırakılır
     /// (servis turu arka planda sürdürür).
     pub async fn request_detached(&self, req: Request) -> Result<Value, BridgeError> {
-        let mut client = self.connect().await?;
+        // Proje bağlayan Send hafıza kapsamını belirler: onaylayıcı rolüyle gider.
+        let mut client = if matches!(req, Request::Send { project_id: Some(_), .. }) {
+            let _ready = self.connect().await?;
+            let secret = std::fs::read_to_string(ipc::approver_token_path(&self.paths))
+                .map_err(|_| protocol("onaylayıcı sırrı okunamadı"))?;
+            Client::connect(
+                &ipc::pipe_name().map_err(|_| protocol("pipe çözülemedi"))?,
+                secret.trim(),
+            )
+            .await
+            .map_err(|_| protocol("onaylayıcı bağlantısı kurulamadı"))?
+        } else {
+            self.connect().await?
+        };
         match round_trip(&mut client, &req).await {
             Ok(Some(resp)) => into_data(resp),
             Ok(None) => Err(protocol("servis bağlantıyı kapattı")),

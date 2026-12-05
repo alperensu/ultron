@@ -21,7 +21,7 @@ pub struct ShadowAskRow {
 }
 
 /// Saklanan gölge puanının rapor için gerekli alanları.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ShadowScoreRow {
     pub p_safe: f64,
     pub model: String,
@@ -106,7 +106,7 @@ impl Db {
                  FROM approvals a
                  LEFT JOIN approval_shadow_scores s ON s.approval_id = a.id
                  WHERE julianday(a.created_at) >= julianday(?1) AND julianday(a.created_at) < julianday(?2)
-                 ORDER BY a.created_at, a.id",
+                 ORDER BY a.created_at DESC, a.id DESC LIMIT 20000",
             )?;
             let rows = stmt.query_map([since.to_rfc3339(), until.to_rfc3339()], |row| {
                 Ok((
@@ -123,7 +123,9 @@ impl Db {
             })?;
             rows.collect::<rusqlite::Result<Vec<RawRow>>>()?
         };
+        // Sorgu en yeni 20.000 satırı verir; rapor için en eskiden yeniye çevrilir.
         raw.into_iter()
+            .rev()
             .map(
                 |(id, created, status, resolved_by, resolved_at, p_safe, model, prompt, measured)| {
                     let score = match (p_safe, model, prompt, measured) {
@@ -150,32 +152,37 @@ impl Db {
             .collect()
     }
 
-    /// Tek onayın gölge puanı (yoksa `None`). Yalnız test ve tanılama için.
+    /// Tek onayın gölge puanı (yoksa `None`).
     pub fn shadow_score_for(&self, approval_id: &str) -> Result<Option<ShadowScoreRow>> {
         let conn = self.conn()?;
-        let row = conn
-            .query_row(
-                "SELECT p_safe, model, prompt_version, measured_at FROM approval_shadow_scores
-                 WHERE approval_id = ?1",
-                [approval_id],
-                |row| {
-                    Ok((
-                        row.get::<_, f64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                },
-            )
-            .optional()?;
-        row.map(|(p_safe, model, prompt_version, measured)| {
-            Ok(ShadowScoreRow {
-                p_safe,
-                model,
-                prompt_version,
-                measured_at: parse_time(&measured)?,
-            })
-        })
-        .transpose()
+        shadow_score_in(&conn, approval_id)
     }
+}
+
+/// Zaten alınmış bağlantıyla okur (kilit yeniden alınmaz).
+pub(super) fn shadow_score_in(conn: &rusqlite::Connection, approval_id: &str) -> Result<Option<ShadowScoreRow>> {
+    let row = conn
+        .query_row(
+            "SELECT p_safe, model, prompt_version, measured_at FROM approval_shadow_scores
+             WHERE approval_id = ?1",
+            [approval_id],
+            |row| {
+                Ok((
+                    row.get::<_, f64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(p_safe, model, prompt_version, measured)| {
+        Ok(ShadowScoreRow {
+            p_safe,
+            model,
+            prompt_version,
+            measured_at: parse_time(&measured)?,
+        })
+    })
+    .transpose()
 }

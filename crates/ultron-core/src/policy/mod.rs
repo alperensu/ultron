@@ -15,7 +15,11 @@ use serde_json::Value;
 use crate::Paths;
 
 pub use command::normalize_shell;
-pub use rules::{evaluate, is_delete_like};
+pub use rules::{
+    evaluate, is_delete_like, path_is_inside_vault, path_is_vault_or_related, protect_vault_root,
+    reset_vault_roots_for_tests, shell_is_recursive_or_destructive, shell_path_candidates, shell_path_candidates_flagged, tool_is_recursive, tool_path_candidates,
+    tool_shell_commands,
+};
 
 /// Onaylanan silmenin ham çalışmak yerine döndüğü gerekçe (Claude `ultron trash` kullanır).
 pub const APPROVED_DELETE_REDIRECT: &str = "Onaylandı: silmek için `ultron trash <yol>` kullan; dosya çöp kutusuna gider ve geri alınabilir.";

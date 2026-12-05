@@ -18,6 +18,7 @@ pub mod prompts;
 pub mod quota;
 pub mod routing;
 pub mod session;
+pub mod shadow_report;
 pub mod summarizer;
 pub mod text_guard;
 pub mod trash;

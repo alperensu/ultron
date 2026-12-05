@@ -234,10 +234,28 @@ pub enum Request {
     MemoryRefresh {
         request_id: String,
     },
-    /// Salt okunur gölge karşılaştırma raporu; puan yazma isteği yoktur.
+    /// Salt okunur gölge karşılaştırma raporu; puan yazma isteği yoktur. `from`/`to`
+    /// `YYYY-AA-GG` (Europe/Istanbul günü) verilirse `since_days` yerine pencere olur.
     ApprovalsShadowReport {
         #[serde(default)]
         since_days: Option<u32>,
+        #[serde(default)]
+        from: Option<String>,
+        #[serde(default)]
+        to: Option<String>,
+    },
+    /// Motor requester'ının dar `memory_search` aracı (Task 9). Sohbet/proje/kitle yalnız canlı
+    /// tur belirtecinden çözülür; istemci bunları seçemez. Approver gerekmez.
+    MemoryToolSearch {
+        token: String,
+        query: String,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// Motor requester'ının dar `memory_get` aracı (Task 9).
+    MemoryToolGet {
+        token: String,
+        id: mem::MemoryId,
     },
 }
 
@@ -277,12 +295,37 @@ impl Request {
             }
             Request::MemoryResolveSuggestion { request_id, .. } => mem::validate_request_id(request_id),
             Request::MemoryRefresh { request_id } => mem::validate_request_id(request_id),
-            Request::ApprovalsShadowReport { since_days } => match since_days {
-                Some(days) if *days == 0 || *days > mem::MAX_SHADOW_REPORT_DAYS => {
-                    Err(mem::ContractError::LimitExceeded)
+            Request::ApprovalsShadowReport { since_days, from, to } => {
+                for date in [from, to].into_iter().flatten() {
+                    let ok = date.len() == 10
+                        && date.bytes().enumerate().all(|(i, b)| {
+                            if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() }
+                        });
+                    if !ok {
+                        return Err(mem::ContractError::InvalidField);
+                    }
                 }
-                _ => Ok(()),
-            },
+                match since_days {
+                    Some(days) if *days == 0 || *days > mem::MAX_SHADOW_REPORT_DAYS => {
+                        Err(mem::ContractError::LimitExceeded)
+                    }
+                    _ => Ok(()),
+                }
+            }
+            Request::MemoryToolSearch { token, query, limit } => {
+                if token.is_empty() || token.len() > 256 {
+                    return Err(mem::ContractError::InvalidField);
+                }
+                mem::validate_query(query)?;
+                // Servisin motor sınırıyla (20) aynı.
+                mem::validate_page_limit(*limit, 20)
+            }
+            Request::MemoryToolGet { token, .. } => {
+                if token.is_empty() || token.len() > 256 {
+                    return Err(mem::ContractError::InvalidField);
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -301,6 +344,8 @@ impl Request {
                 | Request::MemoryResolveSuggestion { .. }
                 | Request::MemoryRefresh { .. }
                 | Request::ApprovalsShadowReport { .. }
+                | Request::MemoryToolSearch { .. }
+                | Request::MemoryToolGet { .. }
         )
     }
 }
@@ -743,10 +788,18 @@ impl std::fmt::Debug for Request {
                 .field("accept", accept)
                 .finish_non_exhaustive(),
             Request::MemoryRefresh { .. } => f.write_str("MemoryRefresh { .. }"),
-            Request::ApprovalsShadowReport { since_days } => f
+            Request::ApprovalsShadowReport { since_days, from, to } => f
                 .debug_struct("ApprovalsShadowReport")
                 .field("since_days", since_days)
+                .field("from", from)
+                .field("to", to)
                 .finish(),
+            Request::MemoryToolSearch { .. } => {
+                f.write_str("MemoryToolSearch { token: <gizli>, query: <gizli>, .. }")
+            }
+            Request::MemoryToolGet { id, .. } => {
+                write!(f, "MemoryToolGet {{ token: <gizli>, id: {id} }}")
+            }
             Request::SetResetRights { pool, count } => f
                 .debug_struct("SetResetRights")
                 .field("pool", pool)

@@ -36,7 +36,8 @@ const MESSAGE_CLIP_CHARS: usize = 500;
 /// Özetleyici çıktısının JSON şeması (agy `--json-schema` ile verilir).
 pub const SUMMARY_SCHEMA: &str = r#"{"type":"object","properties":{"goal":{"type":["string","null"]},"next_step":{"type":["string","null"]},"open_questions":{"type":["array","null"],"items":{"type":"string"}},"done":{"type":["array","null"],"items":{"type":"string"}}},"additionalProperties":false}"#;
 
-const SUMMARY_CHAT: &str = "workstate-summary";
+/// Özetleyici turlarının rezerve sohbet kimliği: asla `ULTRON_TURN_TOKEN` almaz, requester kullanamaz.
+pub const SUMMARY_CHAT: &str = "workstate-summary";
 
 /// Claude özetleyicisinin modeli (Claude Code takma adı).
 pub const HAIKU_MODEL: &str = "haiku";
@@ -279,7 +280,9 @@ impl ClaudeSummarizer {
             effort: None,
             extra_args: Vec::new(),
         };
-        let engine = NoToolsEngine::new(Box::new(ClaudeEngine::new(haiku_cfg)));
+        // Özetleyici güvenilmeyen sohbet metni okur: MCP tümüyle kapalı (boş yapılandırma, hafıza
+        // aracı için --allowedTools yok) ve tur belirteci verilmez.
+        let engine = NoToolsEngine::new(Box::new(ClaudeEngine::new(haiku_cfg).without_memory_tool()));
         Self::new(Box::new(engine), cwd)
     }
 

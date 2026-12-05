@@ -545,8 +545,8 @@ fn memory_requests() -> Vec<Request> {
         Request::MemorySuggestions { status: Some(SuggestionStatus::Pending), cursor: None, limit: Some(10) },
         Request::MemoryResolveSuggestion { request_id: "istek-4".into(), id, accept: true, expected_candidate_hash: hash("aday") },
         Request::MemoryRefresh { request_id: "istek-5".into() },
-        Request::ApprovalsShadowReport { since_days: Some(7) },
-        Request::ApprovalsShadowReport { since_days: None },
+        Request::ApprovalsShadowReport { since_days: Some(7), from: None, to: None },
+        Request::ApprovalsShadowReport { since_days: None, from: None, to: None },
     ]
 }
 
@@ -597,8 +597,8 @@ fn memory_requests_reject_out_of_bounds_input() {
         }),
         Request::MemoryDelete { request_id: "a b".into(), id: id.clone(), expected_revision: Revision::FIRST },
         Request::MemoryRefresh { request_id: "x".repeat(MAX_REQUEST_ID_CHARS + 1) },
-        Request::ApprovalsShadowReport { since_days: Some(0) },
-        Request::ApprovalsShadowReport { since_days: Some(366) },
+        Request::ApprovalsShadowReport { since_days: Some(0), from: None, to: None },
+        Request::ApprovalsShadowReport { since_days: Some(366), from: None, to: None },
     ];
     for request in bad {
         assert!(request.validate_memory().is_err(), "kabul edilmemeliydi: {request:?}");

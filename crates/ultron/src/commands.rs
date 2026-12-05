@@ -82,6 +82,11 @@ pub enum Cmd {
         #[arg(required = true, num_args = 1.., allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Onay kayıtları (yalnız salt okunur gözlem raporları).
+    Approvals {
+        #[command(subcommand)]
+        action: ApprovalsCmd,
+    },
     /// Servis durumunu gösterir.
     Status,
     /// ultrond'u oturum açılışında başlatan görevi kurar ya da kaldırır.
@@ -89,6 +94,24 @@ pub enum Cmd {
         #[command(subcommand)]
         action: ServiceCmd,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ApprovalsCmd {
+    /// Yerel modelin gölge puanı ile insan kararlarının karşılaştırmasını stdout'a yazar.
+    ShadowReport {
+        /// Başlangıç günü (YYYY-AA-GG, Europe/Istanbul).
+        #[arg(long)]
+        from: Option<String>,
+        /// Bitiş günü (YYYY-AA-GG, o gün dahil).
+        #[arg(long)]
+        to: Option<String>,
+    },
+}
+
+/// Daemon raporundan Türkçe metin üretir (dosya yazma yolu yoktur; çıktı stdout'tur).
+pub fn render_shadow_report(report: &ultron_core::memory::contracts::ShadowReport) -> String {
+    crate::shadow_report::format_text(&crate::shadow_report::ShadowSummary::from_wire(report))
 }
 
 #[derive(Debug, Clone, Copy, Subcommand)]
@@ -310,11 +333,32 @@ pub fn hook_action(input: &Value) -> Result<Action> {
             })
         }
         // Yan etkisiz iç araçlar açıkça eşlenir; politika motoru yine ToolCall olarak değerlendirir.
-        "Task" | "Agent" | "BashOutput" | "KillShell" | "LS" | "NotebookRead" | "ExitPlanMode"
-        | "AskUserQuestion" | "Skill" => Ok(Action::ToolCall {
-            tool,
-            input: args.clone(),
-        }),
+        // LS/NotebookRead göreli yolları hook cwd'sine bağlanır (politika motorunun taban dizinine değil).
+        "LS" | "NotebookRead" => {
+            let key = if tool == "LS" { "path" } else { "notebook_path" };
+            let mut args = args.clone();
+            if args.get(key).is_some() {
+                args[key] = Value::String(path(key)?.to_string_lossy().into_owned());
+            } else if tool == "LS" {
+                args[key] = Value::String(cwd.to_string_lossy().into_owned());
+            }
+            Ok(Action::ToolCall { tool, input: args })
+        }
+        "Task" | "Agent" | "BashOutput" | "KillShell" | "ExitPlanMode" | "AskUserQuestion" | "Skill" => {
+            Ok(Action::ToolCall {
+                tool,
+                input: args.clone(),
+            })
+        }
+        // Harness hafıza aracı (Task 9): yalnız bu iki tam ad, yan etkisiz okuma; önek eşleşmesi yok.
+        "mcp__ultron_memory__memory_search" => {
+            field(args, "query")?;
+            Ok(Action::ToolCall { tool, input: args.clone() })
+        }
+        "mcp__ultron_memory__memory_get" => {
+            field(args, "id")?;
+            Ok(Action::ToolCall { tool, input: args.clone() })
+        }
         "Read" | "Grep" | "Glob" | "WebFetch" | "WebSearch" | "TodoWrite" => {
             let mut args = args.clone();
             match tool.as_str() {
@@ -860,6 +904,16 @@ pub async fn run(cli: Cli) -> Result<()> {
                 Some(Response::Error { message }) => bail!("{message}"),
                 _ => bail!("servis beklenmeyen yanıt verdi"),
             }
+        }
+        Cmd::Approvals { action: ApprovalsCmd::ShadowReport { from, to } } => {
+            let request = Request::ApprovalsShadowReport { since_days: None, from, to };
+            request.validate_memory().map_err(|_| anyhow!("tarih YYYY-AA-GG biçiminde olmalı"))?;
+            let mut client = connect_approver().await?;
+            let data = one_reply(&mut client, &request).await
+                .map_err(|_| anyhow!("gölge rapor alınamadı"))?;
+            let report = serde_json::from_value(data).map_err(|_| anyhow!("gölge rapor yanıtı geçersiz"))?;
+            println!("{}", render_shadow_report(&report));
+            Ok(())
         }
         Cmd::Status => {
             let mut client = connect_or_start().await?;

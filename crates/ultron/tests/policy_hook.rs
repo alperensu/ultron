@@ -776,3 +776,28 @@ async fn live_claude_hook_blocks_delete() {
     );
     h.shutdown().await;
 }
+
+#[test]
+fn memory_tools_map_to_read_only_tool_call_by_exact_name_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (tool, args) in [
+        ("mcp__ultron_memory__memory_search", json!({"query": "sentetik"})),
+        ("mcp__ultron_memory__memory_get", json!({"id": "11111111-1111-4111-8111-111111111111"})),
+    ] {
+        assert!(matches!(
+            hook_action(&input(tool, args, tmp.path())).unwrap(),
+            Action::ToolCall { tool: t, .. } if t == tool
+        ));
+    }
+    // Önek/benzer ad eşleşmesi yok; eksik alan ret.
+    for tool in [
+        "mcp__ultron_memory__memory_search2",
+        "mcp__ultron_memory__memory_delete",
+        "mcp__ultron_memory__",
+        "mcp__ultron_memory__memory_get ",
+        "MCP__ULTRON_MEMORY__MEMORY_SEARCH",
+    ] {
+        assert!(hook_action(&input(tool, json!({"query": "x", "id": "y"}), tmp.path())).is_err(), "{tool}");
+    }
+    assert!(hook_action(&input("mcp__ultron_memory__memory_search", json!({}), tmp.path())).is_err());
+}

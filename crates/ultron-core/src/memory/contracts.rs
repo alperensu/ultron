@@ -1379,6 +1379,21 @@ impl ApprovalShadowScore {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShadowReport {
     pub since: DateTime<Utc>,
+    /// Pencere sonu (yarı açık). Eski istemci/daemon için opsiyonel.
+    #[serde(default)]
+    pub until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub unscored: u64,
+    #[serde(default)]
+    pub pending: u64,
+    #[serde(default)]
+    pub timeout: u64,
+    #[serde(default)]
+    pub restart: u64,
+    #[serde(default)]
+    pub human_decided: u64,
+    #[serde(default)]
+    pub late_scored: u64,
     pub total_asks: u64,
     pub scored: u64,
     pub resolved_scored: u64,

@@ -449,13 +449,14 @@ fn safe_commands_allow() {
             "{command}"
         );
     }
-    assert_eq!(
+    // Kodlanmış komut çözümlenir ama asla yalnızca Allow olmaz (Ask).
+    assert!(matches!(
         shell(
             &format!("pwsh -EncodedCommand {}", encoded("Get-ChildItem")),
             &PolicyConfig::default()
         ),
-        Decision::Allow
-    );
+        Decision::Ask { .. }
+    ));
     assert_eq!(
         evaluate(
             &Action::Network {
@@ -691,12 +692,12 @@ fn protected_runtime_ancestor_reads_never_allow_even_with_allow_list() {
                     input: json!({"command": command}),
                 };
                 assert!(
-                    matches!(evaluate(&action, &cfg, &context()), Decision::Ask { .. }),
+                    matches!(evaluate(&action, &cfg, &context()), Decision::Ask { .. } | Decision::Deny { .. }),
                     "{action:?}"
                 );
             }
             assert!(
-                matches!(shell(&command, &cfg), Decision::Ask { .. }),
+                matches!(shell(&command, &cfg), Decision::Ask { .. } | Decision::Deny { .. }),
                 "{command}"
             );
         }
@@ -713,7 +714,7 @@ fn protected_runtime_ancestor_reads_never_allow_even_with_allow_list() {
             assert!(
                 matches!(
                     evaluate(&action, &PolicyConfig::default(), &context()),
-                    Decision::Ask { .. }
+                    Decision::Ask { .. } | Decision::Deny { .. }
                 ),
                 "{action:?}"
             );
@@ -853,7 +854,7 @@ fn ultron_trash_is_allowed() {
 #[test]
 fn normalize_shell_unwraps_and_preserves_argument_boundaries() {
     assert_eq!(
-        normalize_shell("CMD /K \"echo 'Two Words' && PWSh -c 'r`m x'\""),
+        normalize_shell("PWSh -c \"echo 'Two Words' ; rm x\""),
         vec![vec!["echo", "two words"], vec!["rm", "x"]]
     );
     assert_eq!(
@@ -1101,4 +1102,303 @@ fn ultron_trash_exemption_applies_only_to_a_bare_invocation() {
             shell(command, &cfg)
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hafıza kasası: koşulsuz Deny sınıfı (Aşama 5a Task 8 düzeltme turu)
+// ---------------------------------------------------------------------------------------------
+
+const VAULT: &str = "C:/sentetik-kasa-ust/harness-brain";
+const VAULT_PARENT: &str = "C:/sentetik-kasa-ust";
+
+fn protect() {
+    ultron_core::policy::protect_vault_root(std::path::Path::new(VAULT));
+    // Özel karakterli ve 8.3 benzeri kök de kaydedilir (resolve başarısız olsa bile).
+    ultron_core::policy::protect_vault_root(std::path::Path::new("C:/sentetik~1/[x]/brain$"));
+}
+
+fn at(command: &str, cwd: &str) -> Decision {
+    evaluate(
+        &Action::Shell { command: command.into(), cwd: PathBuf::from(cwd) },
+        &PolicyConfig::default(),
+        &context(),
+    )
+}
+
+fn assert_deny(command: &str, cwd: &str) {
+    assert!(matches!(at(command, cwd), Decision::Deny { .. }), "Deny beklenirdi: {command:?} @ {cwd}: {:?}", at(command, cwd));
+}
+
+#[test]
+fn vault_access_is_denied_unconditionally_for_every_action_kind() {
+    protect();
+    let ctx = context();
+    let cfg = PolicyConfig::default();
+    for path in [
+        "C:/sentetik-kasa-ust/harness-brain/inbox/n.md",
+        r"c:\SENTETIK-KASA-UST\Harness-Brain\receipts\a.json",
+        r"\\?\C:\sentetik-kasa-ust\harness-brain",
+    ] {
+        assert!(matches!(evaluate(&Action::FileWrite { path: path.into() }, &cfg, &ctx), Decision::Deny { .. }), "{path}");
+        assert!(matches!(evaluate(&Action::FileDelete { path: path.into() }, &cfg, &ctx), Decision::Deny { .. }), "{path}");
+    }
+    // Ata dizin silme kasayı da siler.
+    assert!(matches!(evaluate(&Action::FileDelete { path: VAULT_PARENT.into() }, &cfg, &ctx), Decision::Deny { .. }));
+    // Okuma araçları (Read/Grep/Glob/LS) ham okuma sayılır.
+    for (tool, input) in [
+        ("Read", json!({"file_path": format!("{VAULT}/me/x.md")})),
+        ("Grep", json!({"pattern": "x", "path": VAULT})),
+        ("Glob", json!({"pattern": format!("{VAULT}/**/*.md")})),
+        ("LS", json!({"path": VAULT})),
+    ] {
+        let d = evaluate(&Action::ToolCall { tool: tool.into(), input }, &cfg, &ctx);
+        assert!(matches!(d, Decision::Deny { .. }), "{tool}: {d:?}");
+    }
+    // allow_list sert sınırı açamaz.
+    let mut allow = PolicyConfig::default();
+    allow.allow_list.push(format!("type {VAULT}/inbox/n.md"));
+    let d = evaluate(&Action::Shell { command: format!("type {VAULT}/inbox/n.md"), cwd: "C:/workspace/project".into() }, &allow, &ctx);
+    assert!(matches!(d, Decision::Deny { .. }));
+}
+
+#[test]
+fn vault_shell_bypasses_after_cd_and_with_non_read_commands_are_denied() {
+    protect();
+    let cwd = "C:/workspace/project";
+    for command in [
+        // cd sonrası göreli yazma/taşıma
+        format!("cd {VAULT_PARENT}; Set-Content harness-brain/inbox/n.md x"),
+        format!("cd {VAULT_PARENT}; Add-Content harness-brain/inbox/n.md x"),
+        format!("cd {VAULT_PARENT}; Out-File harness-brain/inbox/n.md"),
+        format!("cd {VAULT_PARENT}; Move-Item harness-brain/inbox/n.md elsewhere"),
+        format!("cd {VAULT_PARENT}; Rename-Item harness-brain brain2"),
+        format!("cd {VAULT_PARENT}; head harness-brain/inbox/n.md"),
+        format!("cd {VAULT_PARENT}; tail harness-brain/inbox/n.md"),
+        format!("cd {VAULT_PARENT}; fsutil reparsepoint query harness-brain"),
+        format!("Set-Location {VAULT_PARENT}; cat harness-brain/me/x.md"),
+        format!("pushd {VAULT_PARENT}; rm -r harness-brain"),
+        // git -C ata ve mutasyon
+        format!("git -C {VAULT_PARENT} checkout -- ."),
+        format!("git -C {VAULT_PARENT} clean -fdx"),
+        format!("git -C {VAULT} reset --hard"),
+        // cargo/npm konumsal yol
+        format!("cargo new {VAULT}/x"),
+        format!("npm init {VAULT}/y"),
+        // ata dizinde özyinelemeli yıkıcı/ham okuma
+        format!("Remove-Item -Recurse {VAULT_PARENT}"),
+        format!("rm -rf {VAULT_PARENT}"),
+        format!("Get-ChildItem -Recurse {VAULT_PARENT}"),
+        format!("robocopy {VAULT_PARENT} D:/x /MIR"),
+        format!("tree /f {VAULT_PARENT}"),
+        format!("cd {VAULT_PARENT}; Remove-Item * -Recurse"),
+        // bağlantı oluşturma
+        format!("mklink /J C:/workspace/project/k {VAULT}"),
+        format!("New-Item -ItemType Junction -Path C:/workspace/project/k -Target {VAULT}"),
+        // özel karakterli kök (resolve edilemez; ham metin eşleşir)
+        "type C:/sentetik~1/[x]/brain$/me/x.md".to_string(),
+        // kasa içinde cwd
+        "ls".to_string(),
+    ] {
+        let cwd_used = if command == "ls" { VAULT } else { cwd };
+        assert_deny(&command, cwd_used);
+    }
+    // Yönlendirme hedefi
+    assert_deny(&format!("echo x > {VAULT}/inbox/n.md"), cwd);
+    // Ata üzerinde yalın (özyinelemesiz) listeleme serbest kalır.
+    assert!(matches!(at(&format!("ls {VAULT_PARENT}"), cwd), Decision::Allow), "{:?}", at(&format!("ls {VAULT_PARENT}"), cwd));
+    // Bilinmeyen cwd + göreli yazma Allow olamaz.
+    assert!(!matches!(at("cd $x; Set-Content a.txt y", cwd), Decision::Allow));
+}
+
+#[test]
+fn memory_tools_are_allowed_with_strict_shape_and_any_query_text() {
+    let ctx = context();
+    let cfg = PolicyConfig::default();
+    let call = |tool: &str, input: serde_json::Value| evaluate(&Action::ToolCall { tool: tool.into(), input }, &cfg, &ctx);
+    for query in ["Ultron'un (notu) $x; \"a", "rm -rf /", "C:/sentetik-kasa-ust/harness-brain"] {
+        assert_eq!(call("mcp__ultron_memory__memory_search", json!({"query": query, "limit": 5})), Decision::Allow, "{query}");
+    }
+    assert_eq!(
+        call("mcp__ultron_memory__memory_get", json!({"id": "11111111-1111-4111-8111-111111111111", "budget": 500})),
+        Decision::Allow
+    );
+    for (tool, input) in [
+        ("mcp__ultron_memory__memory_search", json!({"query": "a", "path": "C:/x"})),
+        ("mcp__ultron_memory__memory_search", json!({"query": 5})),
+        ("mcp__ultron_memory__memory_search", json!({"query": "x".repeat(257)})),
+        ("mcp__ultron_memory__memory_search", json!({})),
+        ("mcp__ultron_memory__memory_get", json!({"id": "../x"})),
+        ("mcp__ultron_memory__memory_get", json!({"id": "11111111-1111-4111-8111-111111111111", "x": 1})),
+    ] {
+        assert!(matches!(call(tool, input.clone()), Decision::Deny { .. }), "{tool} {input}");
+    }
+}
+
+// --- Düzeltme turu 2: belirsiz ayrıştırma asla Allow değil -------------------------------------
+
+fn not_allow(command: &str) {
+    protect();
+    let d = at(command, "C:/workspace/project");
+    assert!(!matches!(d, Decision::Allow), "Allow olmamalı: {command:?}: {d:?}");
+}
+
+#[test]
+fn shell_rejoin_quote_and_wrapper_tricks_never_allow() {
+    for command in [
+        // powershell/cmd çok argümanlı yeniden birleştirme
+        "powershell -c git status ';cd' 'C:/sentetik-kasa-ust;cat' 'harness-brain/me/x.md'",
+        "pwsh -Command git status ';rm' '-r' 'x'",
+        "cmd /c git status '&del' x",
+        "cmd /c git status & del x",
+        // Git Bash bitişik tırnak: c''''d -> cd
+        "c''''d C:/sentetik-kasa-ust; cat harness-brain/me/x.md",
+        "r''''m -r C:/sentetik-kasa-ust",
+        // bash -c konumsal parametre
+        "bash -c 'cat \"$1\"' _ harness-brain/me/x.md",
+        // sarmalayıcılar
+        "Start-Process powershell -ArgumentList '-enc','AAAA'",
+        "saps cmd -ArgumentList '/c','dir'",
+        "Invoke-Expression 'git status'",
+        "iex 'git status'",
+        "& 'git' status",
+        "cmd /k git status",
+        "powershell -EncodedCommand ZwBpAHQAIABzAHQAYQB0AHUAcwA=",
+        "powershell -en ZwBpAHQAIABzAHQAYQB0AHUAcwA=",
+        // git -c tehlikeli anahtarlar
+        "git -c core.pager=calc status",
+        "git -c core.fsmonitor=calc status",
+        "git -c core.hooksPath=C:/x status",
+        "git -c diff.external=calc diff",
+        "git -c credential.helper=x fetch",
+        "git -c alias.st=!calc st",
+        "git -c include.path=C:/x status",
+        "git -c safe.directory=* status",
+        "git -c core.sshCommand=calc fetch",
+        "git -c foo.textconv=calc diff",
+    ] {
+        not_allow(command);
+    }
+    // Düz argümanlı güvenli çağrılar etkilenmez.
+    assert!(matches!(at("git status", "C:/workspace/project"), Decision::Allow));
+    assert!(matches!(at("powershell -c git status", "C:/workspace/project"), Decision::Allow));
+}
+
+#[test]
+fn git_config_pointing_into_the_vault_is_denied() {
+    protect();
+    assert_deny(&format!("git -c core.worktree={VAULT} status"), "C:/workspace/project");
+    assert_deny("git -c core.worktree=harness-brain status", VAULT_PARENT);
+}
+
+#[test]
+fn vault_mention_matches_whole_path_components_and_scans_only_path_keys() {
+    protect();
+    let ctx = context();
+    let cfg = PolicyConfig::default();
+    // Kardeş dizin (ek ad) kasa değildir.
+    let sibling = format!("{VAULT}-eski/notes.md");
+    assert!(!matches!(
+        evaluate(&Action::FileWrite { path: sibling.into() }, &cfg, &ctx),
+        Decision::Deny { .. }
+    ));
+    // İçerik alanlarında kasa yolu geçmesi Deny sebebi değildir; yol anahtarında geçmesi öyledir.
+    let write = |input: serde_json::Value| evaluate(&Action::ToolCall { tool: "Write".into(), input }, &cfg, &ctx);
+    assert!(!matches!(
+        write(json!({"file_path": "C:/workspace/project/README.md", "content": format!("bkz. {VAULT}/me")})),
+        Decision::Deny { .. }
+    ));
+    assert!(matches!(
+        write(json!({"file_path": format!("{VAULT}/me/x.md"), "content": "x"})),
+        Decision::Deny { .. }
+    ));
+    assert!(matches!(
+        evaluate(
+            &Action::ToolCall {
+                tool: "MultiEdit".into(),
+                input: json!({"file_path": "C:/workspace/project/a.md", "edits": [{"old_string": VAULT, "new_string": VAULT}]}),
+            },
+            &cfg,
+            &ctx
+        ),
+        decision if !matches!(decision, Decision::Deny { .. })
+    ));
+}
+
+// --- Düzeltme turu 3 ---------------------------------------------------------------------------
+
+#[test]
+fn wrapper_pre_flag_args_escapes_and_launchers_never_allow() {
+    for command in [
+        "pwsh -WorkingDirectory harness-brain -c \"cat x.md\"",
+        "powershell -File evil.ps1 -c \"git status\"",
+        "bash evil.sh -c \"git status\"",
+        "powershell -ExecutionPolicy Bypass -c git status",
+        "powershell -c . ./evil.ps1",
+        "cmd /v:on /c dir",
+        // kaçış farkları
+        "echo \"x\\\" ; Remove-Item dosya # \"",
+        "echo \"x^\" ; rm dosya # \"",
+        "echo a^;rm dosya",
+        "echo a`&del dosya",
+        "echo `rm dosya` x",
+        "echo a\\;rm dosya",
+        "echo a\\&del dosya",
+        // başlatıcılar / komut konumunda değişken
+        ". Remove-Item x",
+        "Start-Job -FilePath x.ps1",
+        "Start-ThreadJob { dir }",
+        "wsl ls",
+        "env FOO=1 git status",
+        "command git status",
+        "time git status",
+        "timeout 5 git status",
+        "source ./x.sh",
+        "eval git status",
+        "%COMSPEC% /c dir",
+        "$cmd status",
+    ] {
+        not_allow(command);
+    }
+    // Zararsız bayraklar ve düz çağrılar etkilenmez.
+    for ok in ["powershell -NoProfile -NonInteractive -c git status", "bash --norc -c 'git status'", "cmd /d /s /c dir"] {
+        assert!(matches!(at(ok, "C:/workspace/project"), Decision::Allow), "{ok}: {:?}", at(ok, "C:/workspace/project"));
+    }
+    // Bayrak öncesi çalışma dizini kasayı gösterirse Deny.
+    assert_deny(&format!("pwsh -WorkingDirectory {VAULT} -c \"cat not.md\""), "C:/workspace/project");
+}
+
+#[test]
+fn path_candidates_include_config_flag_values() {
+    let cwd = std::path::Path::new("C:/workspace/project");
+    let has = |command: &str, want: &str| {
+        let list = ultron_core::policy::shell_path_candidates(command, cwd);
+        list.iter().any(|p| p.to_string_lossy().replace('\\', "/") == want)
+    };
+    assert!(has("cargo --config C:/Sentetik/Link/cfg.toml check", "c:/sentetik/link/cfg.toml"));
+    assert!(has("cargo check --manifest-path=C:/Sentetik/Link/Cargo.toml", "c:/sentetik/link/cargo.toml"));
+    assert!(has("git -c core.worktree=C:/Sentetik/Link status", "c:/sentetik/link"));
+    assert!(has("cargo -Z build-dir=C:/Sentetik/Link check", "c:/sentetik/link"));
+}
+
+#[test]
+fn allow_is_downgraded_to_ask_when_vault_name_appears_but_deny_stays() {
+    protect();
+    let cwd = "C:/workspace/project";
+    for command in ["git commit -m \"harness-brain notlari\"", "echo HARNESS-BRAIN", "dir C:/Sentetik-Kasa-Ust/Harness-Brain-eski"] {
+        assert!(matches!(at(command, cwd), Decision::Ask { .. }), "{command}: {:?}", at(command, cwd));
+    }
+    assert_deny(&format!("type {VAULT}/me/x.md"), cwd);
+    let d = evaluate(
+        &Action::FileWrite { path: "C:/workspace/project/harness-brain-notlari.md".into() },
+        &PolicyConfig::default(),
+        &context(),
+    );
+    assert!(matches!(d, Decision::Ask { .. }), "{d:?}");
+    // Hafıza aracı aynen Allow kalır.
+    let d = evaluate(
+        &Action::ToolCall { tool: "mcp__ultron_memory__memory_search".into(), input: json!({"query": "harness-brain"}) },
+        &PolicyConfig::default(),
+        &context(),
+    );
+    assert_eq!(d, Decision::Allow);
 }

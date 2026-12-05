@@ -551,7 +551,7 @@ async fn seeded() -> (Env, MemoryId, MemoryId, MemoryId, MemoryId) {
 async fn end_to_end_search_and_get_with_attribution_and_audience_matrix() {
     let (e, alpha, beta, private, open) = seeded().await;
     let before = snapshot(&e.vault_root);
-    let grant = turn_grant::issue(&e.chat, Path::new("C:/sentetik/alpha"));
+    let grant = turn_grant::issue_scoped(&e.chat, Path::new("C:/sentetik/alpha"), Some("alpha".into()));
     let mut mcp = spawn_mcp(&e, Some(grant.token()));
 
     let init = mcp.rpc(json!({"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-06-18"}})).await;
@@ -607,7 +607,7 @@ async fn missing_or_expired_token_yields_generic_error_that_reveals_nothing() {
     mcp.close().await;
 
     // Uydurma ve süresi dolmuş belirteç: aynı genel hata, not içeriği/adı yok.
-    let grant = turn_grant::issue(&e.chat, Path::new("C:/sentetik/alpha"));
+    let grant = turn_grant::issue_scoped(&e.chat, Path::new("C:/sentetik/alpha"), Some("alpha".into()));
     let expired = grant.token().to_owned();
     drop(grant);
     for token in [expired.as_str(), "uydurma-belirtec"] {
@@ -625,7 +625,7 @@ async fn missing_or_expired_token_yields_generic_error_that_reveals_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_daemon_token_or_missing_daemon_is_a_generic_error() {
     let (e, _alpha, _b, _p, _o) = seeded().await;
-    let grant = turn_grant::issue(&e.chat, Path::new("C:/sentetik/alpha"));
+    let grant = turn_grant::issue_scoped(&e.chat, Path::new("C:/sentetik/alpha"), Some("alpha".into()));
     // Daemon Hello token'ı bozulursa (yanlış kimlik) istek reddedilir, ham ileti sızmaz.
     std::fs::write(ultron_core::ipc::token_path(&e.paths), "yanlis-daemon-tokeni").unwrap();
     let mut mcp = spawn_mcp(&e, Some(grant.token()));

@@ -316,7 +316,7 @@ async fn engine_reader_is_token_bound_and_scope_comes_from_the_turn() {
         e.svc.memory_search("yok-token", "ortaksozcuk".into(), None).await.unwrap_err(),
         MemoryError::Unauthorized(AuthzDenied::TokenRequired)
     );
-    let grant = turn_grant::issue("eng-chat", std::path::Path::new("C:/sentetik/alpha"));
+    let grant = turn_grant::issue_scoped("eng-chat", std::path::Path::new("C:/sentetik/alpha"), Some("alpha".into()));
     let ctx = e.svc.memory_search(grant.token(), "ortaksozcuk".into(), None).await.unwrap();
     let mut ids: Vec<_> = ctx.items.iter().map(|i| i.item_id.clone()).collect();
     ids.sort_by(|x, y| x.as_str().cmp(y.as_str()));
@@ -532,7 +532,7 @@ async fn index_failure_and_chat_ref_return_real_errors() {
 #[tokio::test]
 async fn shadow_report_is_not_faked() {
     let e = env();
-    assert_eq!(e.svc.shadow_report(None).await.unwrap_err(), MemoryError::NotImplemented);
+    assert_eq!(e.svc.shadow_report(None, None, None).await.unwrap().total_asks, 0);
 }
 
 #[tokio::test]

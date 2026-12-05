@@ -181,6 +181,13 @@ impl ClaudeEngine {
         self
     }
 
+    /// Hafıza MCP sunucusunu ve `--allowedTools` girdisini tümüyle kapatır (özetleyici gibi
+    /// güvenilmeyen metin işleyen turlar için).
+    pub fn without_memory_tool(mut self) -> Self {
+        self.memory_tool = Some(None);
+        self
+    }
+
     fn memory_binary(&self) -> Option<PathBuf> {
         match &self.memory_tool {
             None => crate::memory::tools::default_memory_binary(),

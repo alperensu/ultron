@@ -244,6 +244,15 @@ impl MemoryConfig {
     }
 }
 
+/// Onay ayarları (`[approvals]`). Gölge mod yalnız gözlemdir; otomatik onay yoktur.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApprovalsConfig {
+    /// Ollaya yürütülebilir dosyası (mutlak). `None`: varsayılan kurulum yolu denenir; yoksa
+    /// gölge ölçüm sessizce kapalıdır.
+    pub shadow_ollaya_path: Option<String>,
+}
+
 /// Ultron genel yapılandırması (`root\config.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -260,6 +269,8 @@ pub struct Config {
     pub telegram: TelegramConfig,
     /// Hafıza kasası ve bütçeleri (`[memory]`).
     pub memory: MemoryConfig,
+    /// Onay ayarları (`[approvals]`).
+    pub approvals: ApprovalsConfig,
 }
 
 /// Havuz başına kalan sıfırlama hakları; `None` = bilinmiyor.
@@ -283,6 +294,7 @@ impl Default for Config {
             summarizer: SummarizerMode::Auto,
             telegram: TelegramConfig::default(),
             memory: MemoryConfig::default(),
+            approvals: ApprovalsConfig::default(),
         }
     }
 }
