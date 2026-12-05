@@ -79,8 +79,7 @@ pub fn turn_receipt(chat_id: &str, events: &[StoredEvent], end_seq: i64) -> Resu
 
 /// Veritabanından olayları okuyup [`turn_receipt`] üretir (kabul anı yeniden kurulumu için).
 pub fn turn_receipt_from_db(db: &Db, chat_id: &str, end_seq: i64) -> Result<Receipt> {
-    let events = db.events_tail(chat_id, RECENT_EVENTS_WINDOW)?;
-    let events: Vec<StoredEvent> = events.into_iter().filter(|e| e.seq <= end_seq).collect();
+    let events = db.events_tail_upto(chat_id, end_seq, RECENT_EVENTS_WINDOW)?;
     turn_receipt(chat_id, &events, end_seq)
 }
 

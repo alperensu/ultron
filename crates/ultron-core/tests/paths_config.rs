@@ -360,3 +360,28 @@ fn unknown_memory_keys_are_rejected_with_a_clear_error() {
     let err = load_config_text("[telegram]\nallowed_user_ids = [101,,202]\n").unwrap_err().to_string();
     assert_eq!(err, "config.toml çözümlenemedi");
 }
+
+#[test]
+fn vault_path_under_state_root_or_with_other_case_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::from_root(tmp.path().join("kok"));
+    paths.ensure().unwrap();
+    let resolve = |p: &std::path::Path| {
+        ultron_core::config::MemoryConfig { vault_path: Some(p.to_string_lossy().into_owned()), ..Default::default() }
+            .resolve_vault(&paths)
+    };
+    // Kök altındaki herhangi bir yer (state dışı olsa bile) reddedilir.
+    assert!(resolve(&paths.root.join("baska").join("kasa")).is_err());
+    // Windows'ta harf büyüklüğü fark yaratmaz: BÜYÜK harfli yol da aynı dizindir.
+    if cfg!(windows) {
+        let upper = std::path::PathBuf::from(paths.run.to_string_lossy().to_uppercase());
+        assert!(resolve(&upper).is_err(), "{upper:?}");
+        let upper_root = std::path::PathBuf::from(paths.root.to_string_lossy().to_uppercase());
+        assert!(resolve(&upper_root.join("x")).is_err());
+    }
+    // Kanonik biçim: kök üst dizini (var olan) ve '.' bileşenli yol da reddedilir.
+    assert!(resolve(tmp.path()).is_err());
+    // Ayrık dizin kabul edilir.
+    let other = tempfile::tempdir().unwrap();
+    assert!(resolve(&other.path().join("kasa")).is_ok());
+}

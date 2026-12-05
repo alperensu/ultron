@@ -264,6 +264,11 @@ async fn memory_requests_are_validated_before_the_service_runs() {
     assert!(call(&mut c, Request::MemorySearch { query: long.clone(), project: None, limit: None }).await.is_err());
     assert!(call(&mut c, Request::MemorySearch { query: "a".into(), project: None, limit: Some(100_000) }).await.is_err());
     assert!(call(&mut c, Request::MemoryRefresh { request_id: "../kotu".into() }).await.is_err());
+    assert!(call(&mut c, Request::MemoryChangesSince { cursor: Some(-1), limit: None }).await.is_err());
+    assert!(call(&mut c, Request::MemoryChangesSince { cursor: Some(0), limit: Some(100_000) }).await.is_err());
+    let base = call(&mut c, Request::MemoryChangesSince { cursor: None, limit: None }).await.unwrap();
+    assert_eq!(base["changes"].as_array().unwrap().len(), 0);
+    assert!(base["next_cursor"].is_i64());
     assert!(call(&mut c, Request::ApprovalsShadowReport { since_days: Some(0), from: None, to: None }).await.is_err());
     assert!(call(&mut c, Request::ApprovalsShadowReport { since_days: None, from: Some("2026/01/01".into()), to: None })
         .await

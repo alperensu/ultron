@@ -1331,3 +1331,41 @@ async fn memory_commands_use_approver_role_and_requester_cannot_read_or_mutate()
     drop(requester);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn desktop_send_to_project_bound_chat_uses_approver_and_catalog_import_is_admin() {
+    use ultron_core::ipc::Response;
+    let _env = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::from_root(tmp.path().join("ultron"));
+    paths.ensure().unwrap();
+    let pipe = format!(r"\\.\pipe\ultron-test-{}", uuid::Uuid::new_v4());
+    set_env("ULTRON_HOME", &paths.root);
+    set_env("ULTRON_PIPE_NAME", &pipe);
+    let cwd = tmp.path().join("proje");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let bridge = Bridge::new(paths.clone(), None);
+    let server = start_server(&paths, &pipe).await;
+    let db = ultron_core::Db::open(&paths.db).unwrap();
+    db.upsert_project(&ultron_core::ipc::ProjectInfo {
+        id: "p1".into(), name: "Sentetik".into(), path: cwd.to_string_lossy().into_owned(),
+        aliases: vec![], description: None, last_active_at: None,
+    }).unwrap();
+    db.insert_chat("bagli", None, "", "2026-12-05T00:00:00Z".parse().unwrap()).unwrap();
+    db.bind_chat_project("bagli", "p1").unwrap();
+    // Requester bağlantısı proje bağlı sohbete (örtük miras) yazamaz.
+    let mut requester = bridge.connect().await.unwrap();
+    requester.send(&send(&cwd, "bagli")).await.unwrap();
+    assert!(matches!(requester.next().await.unwrap(), Some(Response::Error { message }) if message.contains("projeye bağlı")));
+    // Masaüstü yolu (request_detached) aynı Send'i onaylayıcıyla yapar.
+    let first = bridge.request_detached(send(&cwd, "bagli")).await.unwrap();
+    assert_eq!(first["chat_id"], "bagli");
+    // Katalog içe aktarma onaylayıcı bağlantısıyla çalışır (requester reddedilir).
+    let catalog = tmp.path().join("katalog.md");
+    std::fs::write(&catalog, "## Katalog Projesi\n- Yol: C:/work/katalog\n").unwrap();
+    let mut requester = bridge.connect().await.unwrap();
+    requester.send(&Request::ImportCatalog { path: catalog.to_string_lossy().into_owned() }).await.unwrap();
+    assert!(matches!(requester.next().await.unwrap(), Some(Response::Error { message }) if message.contains("onaylayıcı")));
+    bridge.request(Request::ImportCatalog { path: catalog.to_string_lossy().into_owned() }).await.unwrap();
+    server.shutdown().await;
+}

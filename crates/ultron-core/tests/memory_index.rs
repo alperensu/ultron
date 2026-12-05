@@ -336,3 +336,32 @@ fn rebuild_many_items_and_fts_rowids_stay_consistent() {
     assert!(ids(&db, "ortak7").is_empty());
     assert_eq!(ids(&db, "yenimetin").len(), 1);
 }
+
+#[test]
+fn unchanged_upsert_restores_dropped_receipt_link_and_evidence() {
+    let (_d, db) = open();
+    let id = MemoryId::new();
+    let mut it = item(&id, "me/a.md", "Sentetik", "çok makbuzlu", 1);
+    let second = receipt("ikinci-makbuz");
+    it.receipts.push(second.clone());
+    let first_hash = it.receipts[0].hash.clone();
+    assert_eq!(db.memory_upsert_item(&it).unwrap(), UpsertOutcome::Inserted);
+    // Servis makbuzu okunamaz sayıp bağlantısını düşürdü ve diğerinin kanıtını "yok" yaptı.
+    db.memory_sync_receipt_evidence(
+        Audience::Desktop,
+        &id,
+        it.revision,
+        &[(first_hash.clone(), false)],
+        std::slice::from_ref(&second.hash),
+    )
+    .unwrap();
+    let states = db.memory_current_receipt_states(Audience::Desktop).unwrap();
+    assert_eq!(states[id.as_str()], vec![(first_hash.clone(), false)]);
+    // Zincir onarıldı: aynı revizyon yeniden gelir; bağlantı ve kanıt geri gelmeli.
+    assert_eq!(db.memory_upsert_item(&it).unwrap(), UpsertOutcome::Unchanged);
+    let mut got = db.memory_current_receipt_states(Audience::Desktop).unwrap().remove(id.as_str()).unwrap();
+    got.sort_by(|a, b| a.0.hex().cmp(b.0.hex()));
+    let mut want = vec![(first_hash, true), (second.hash, true)];
+    want.sort_by(|a, b| a.0.hex().cmp(b.0.hex()));
+    assert_eq!(got, want);
+}

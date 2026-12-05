@@ -54,7 +54,12 @@ pub fn route(db: &Db, text: &str, active_project: Option<&str>) -> Result<RouteR
         {
             markers.insert(fold(folder));
         }
-        if let Ok(entries) = std::fs::read_dir(Path::new(&project.path)) {
+        // Yalnız düz yerel sürücü yolu ve kasayla ilişkisiz proje dizini okunur (UNC/göreli/kök yok).
+        let project_dir = Path::new(&project.path);
+        let readable = crate::policy::is_plain_local_path(project_dir)
+            && !crate::policy::workspace_path_forbidden(project_dir);
+        let listing = if readable { std::fs::read_dir(project_dir) } else { Err(std::io::ErrorKind::PermissionDenied.into()) };
+        if let Ok(entries) = listing {
             for entry in entries.flatten() {
                 if let Some(name) = entry.file_name().to_str() {
                     markers.insert(fold(name));

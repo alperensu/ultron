@@ -1343,6 +1343,14 @@ pub struct MemoryChange {
     pub kind: MemoryChangeKind,
 }
 
+/// Değişim günlüğü sayfası: yalnız kimlik/tür kayıtları (not içeriği yok). `next_cursor` bir
+/// sonraki istekte `cursor` olarak verilir.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryChangePage {
+    pub changes: Vec<MemoryChange>,
+    pub next_cursor: i64,
+}
+
 // ---------------------------------------------------------------------------------------------
 // Gölge onay puanı
 // ---------------------------------------------------------------------------------------------

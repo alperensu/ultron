@@ -120,9 +120,13 @@ impl TurnService {
         self.submit(request).map(|(accepted, _)| accepted)
     }
 
-    pub(crate) fn submit_local_with_cursor(&self, mut request: SubmitUserMessage) -> Result<(AcceptedTurn, i64), GatewayError> {
+    /// Yerel gönderim; `allow_project_scope=false` (requester) ise proje bağı olan ya da projeye
+    /// bağlanan sohbet reddedilir. Sohbetin projesi kabul kilidi altında okunur ve kabulden hemen
+    /// sonra yeniden doğrulanır (arada onaylayıcı UpdateChat ile proje bağlayamaz).
+    pub(crate) fn submit_local_scoped(&self, mut request: SubmitUserMessage, allow_project_scope: bool)
+        -> Result<(AcceptedTurn, i64), GatewayError> {
         request.origin = TurnOrigin::Local;
-        self.submit(request)
+        self.submit_scoped(request, allow_project_scope)
     }
 
     pub async fn resolve_local_approval(&self, role: crate::telegram::control::ControlRole, approval_id: &str, approve: bool) -> Result<ApprovalStatus, GatewayError> {
@@ -151,7 +155,11 @@ impl TurnService {
         Ok(())
     }
 
-    fn submit(&self, mut request: SubmitUserMessage) -> Result<(AcceptedTurn, i64), GatewayError> {
+    fn submit(&self, request: SubmitUserMessage) -> Result<(AcceptedTurn, i64), GatewayError> {
+        self.submit_scoped(request, true)
+    }
+
+    fn submit_scoped(&self, mut request: SubmitUserMessage, allow_project_scope: bool) -> Result<(AcceptedTurn, i64), GatewayError> {
         self.origin(&request.origin)?;
         let remote = matches!(request.origin, TurnOrigin::Telegram { .. });
         if request.text.trim().is_empty() || request.text.len() > 1024 * 1024 { return Err(GatewayError::InvalidInput); }
@@ -187,9 +195,14 @@ impl TurnService {
                 return Err(GatewayError::NeedsAttention);
             } else { PathBuf::new() };
         }
+        // UNC/aygıt/göreli cwd: dosya sistemine (canonicalize, SMB) dokunmadan reddedilir.
+        if !request.cwd.as_os_str().is_empty() && !ultron_core::policy::is_plain_local_path(&request.cwd) {
+            return Err(GatewayError::InvalidInput);
+        }
         let project_id = existing.as_ref().and_then(|chat| chat.project_id.clone()).or(request.project_id.clone());
         if let (Some(chat), Some(requested)) = (&existing, &request.project_id)
             && chat.project_id.as_ref().is_some_and(|bound| bound != requested) { return Err(GatewayError::InvalidInput); }
+        if !allow_project_scope && project_id.is_some() { return Err(GatewayError::Unauthorized); }
         let project = project_id.as_ref().map(|id| deps.db.get_project(id).map_err(unavailable)?.ok_or(GatewayError::NotFound)).transpose()?;
         let cwd = if let Some(project) = &project { PathBuf::from(&project.path) }
             else if request.cwd.as_os_str().is_empty() || same_path(&request.cwd, &deps.user_home) {
@@ -199,9 +212,7 @@ impl TurnService {
             } else { request.cwd };
         if !cwd.is_absolute() { return Err(GatewayError::InvalidInput); }
         // Hafıza kasası (ya da içi) çalışma dizini olamaz; kanonik biçim de denetlenir.
-        if ultron_core::policy::path_is_inside_vault(&cwd)
-            || std::fs::canonicalize(&cwd).is_ok_and(|c| ultron_core::policy::path_is_inside_vault(&c))
-        {
+        if ultron_core::policy::workspace_path_forbidden(&cwd) {
             return Err(GatewayError::InvalidInput);
         }
         let engine = request.engine.or(deps.db.chat_engine(&chat_id).map_err(unavailable)?).unwrap_or(deps.config.default_engine);
@@ -209,6 +220,8 @@ impl TurnService {
         if !deps.config.engines.iter().any(|e| e.id == engine && e.enabled) { return Err(GatewayError::Unavailable); }
         let mut reservation = deps.manager.reserve_turn(&chat_id, engine).map_err(|_| GatewayError::Busy)?;
         deps.db.insert_chat(&chat_id, None, "", Utc::now()).map_err(unavailable)?;
+        // Proje kapsamı burada (kabul kilidi altında) dondurulur; tur boyunca DB'den yeniden okunmaz.
+        SessionManager::freeze_project(&mut reservation, project.as_ref().map(|p| (p.id.clone(), p.name.clone())));
         if let Some(project) = project { deps.db.bind_chat_project(&chat_id, &project.id).map_err(unavailable)?; }
         let stream_cursor = deps.db.next_seq(&chat_id).map_err(unavailable)? - 1;
         let policy = if request.elevated { ToolPolicy::Full } else { request.policy.into() };
@@ -231,6 +244,11 @@ impl TurnService {
         };
         // Kabul kalıcılaştıktan sonra hazırlık hatası da aynı completion yoluna gider.
         let preparation = (|| {
+            // Kabulden sonra proje bağı eklenmişse requester turu yürümez (TOCTOU kapısı).
+            if !allow_project_scope
+                && deps.db.get_chat(&chat_id).map_err(unavailable)?.is_some_and(|chat| chat.project_id.is_some()) {
+                return Err(GatewayError::Unauthorized);
+            }
             if let TurnOrigin::Telegram { update_id, .. } = &request.origin
                 && !deps.db.start_telegram_inbox(bot_id.ok_or(GatewayError::Unavailable)?, *update_id).map_err(unavailable)? {
                 return Err(GatewayError::NeedsAttention);
@@ -271,7 +289,10 @@ impl TurnService {
                 if let Some(id) = elevation { wait_elevation(&inner.deps, &id, &execution.reservation.cancellation_token()).await.map_err(unavailable)?; }
                 // Devam girişinin taze grant'ini SessionManager üretir.
                 let _grant = matches!(&execution.source, ExecutionSource::AcceptedUser(_))
-                    .then(|| ultron_core::turn_grant::issue_for_chat(&inner.deps.db, &chat_id, &execution.cwd));
+                    .then(|| match SessionManager::frozen_project(&execution.reservation) {
+                        Some(frozen) => ultron_core::turn_grant::issue_scoped(&chat_id, &execution.cwd, frozen.map(|(_, name)| name)),
+                        None => ultron_core::turn_grant::issue_for_chat(&inner.deps.db, &chat_id, &execution.cwd),
+                    });
                 let outcome = run_audited(&inner.deps.manager, &inner.deps.log, &chat_id, inner.deps.executor.execute(execution)).await.map_err(unavailable)?;
                 let end_seq = if remote && matches!(outcome, TurnOutcome::Cancelled) {
                     // Ready sınırı iptal olayını işaret eder; restart aynı sonucu okuyabilir.
@@ -914,6 +935,40 @@ mod tests {
         assert!(matches!(env.service.submit_user_message(request).await, Err(GatewayError::Unavailable)));
         assert!(env.db.telegram_inbox_entry(999, 1).unwrap().is_none());
         assert_eq!(env.executor.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn requester_scope_is_enforced_inside_submit_where_chat_project_is_read() {
+        let env = env();
+        let local = |chat: &str, project: Option<&str>| {
+            let mut r = request(0);
+            r.chat_id = Some(chat.into());
+            r.project_id = project.map(str::to_string);
+            r.origin = TurnOrigin::Local;
+            r
+        };
+        // Requester (allow_project_scope=false) proje bağlayamaz.
+        assert!(matches!(env.service.submit_local_scoped(local("rq", Some("p1")), false), Err(GatewayError::Unauthorized)));
+        // Projesiz sohbet requester için serbest.
+        let ok = env.service.submit_local_scoped(local("rq2", None), false).unwrap().0;
+        ok.completion.await.unwrap().unwrap();
+        // Sohbet sonradan (onaylayıcı UpdateChat ile) projeye bağlandı: requester artık miras alamaz.
+        env.db.bind_chat_project("rq2", "p1").unwrap();
+        assert!(matches!(env.service.submit_local_scoped(local("rq2", None), false), Err(GatewayError::Unauthorized)));
+        // Onaylayıcı aynı gönderimi yapabilir.
+        let approved = env.service.submit_local_scoped(local("rq2", None), true).unwrap().0;
+        approved.completion.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn unc_and_device_cwd_are_rejected_before_any_filesystem_call() {
+        let env = env();
+        for cwd in [r"\\localhost\C$\x", r"\\127.0.0.1\share", r"\\?\UNC\host\share\x", r"\\.\pipe\x", r"relative\dir"] {
+            let mut r = request(0);
+            r.origin = TurnOrigin::Local;
+            r.cwd = PathBuf::from(cwd);
+            assert!(matches!(env.service.submit_local_scoped(r, true), Err(GatewayError::InvalidInput)), "{cwd}");
+        }
     }
 
     #[tokio::test]

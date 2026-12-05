@@ -236,6 +236,14 @@ pub enum Request {
     },
     /// Son taramanın çakışma/karantina dosyaları (indeksli olmayanlar); yalnız onaylayıcı.
     MemoryProblems,
+    /// Kalıcı değişim günlüğünü imleçten okur (masaüstü yoklaması). `cursor` yoksa değişim
+    /// dönmez; yalnız güncel imleç verilir (taban çizgisi). Yalnız onaylayıcı.
+    MemoryChangesSince {
+        #[serde(default)]
+        cursor: Option<i64>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
     /// Salt okunur gölge karşılaştırma raporu; puan yazma isteği yoktur. `from`/`to`
     /// `YYYY-AA-GG` (Europe/Istanbul günü) verilirse `since_days` yerine pencere olur.
     ApprovalsShadowReport {
@@ -279,6 +287,12 @@ impl Request {
                 mem::validate_page_limit(*limit, mem::MAX_PAGE_LIMIT)
             }
             Request::MemoryGet { .. } | Request::MemoryProblems => Ok(()),
+            Request::MemoryChangesSince { cursor, limit } => {
+                if cursor.is_some_and(|c| c < 0) {
+                    return Err(mem::ContractError::InvalidField);
+                }
+                mem::validate_page_limit(*limit, mem::MAX_PAGE_LIMIT)
+            }
             Request::MemorySearch { query, project, limit } => {
                 mem::validate_query(query)?;
                 if let Some(project) = project {
@@ -346,6 +360,7 @@ impl Request {
                 | Request::MemoryResolveSuggestion { .. }
                 | Request::MemoryRefresh { .. }
                 | Request::MemoryProblems
+                | Request::MemoryChangesSince { .. }
                 | Request::ApprovalsShadowReport { .. }
                 | Request::MemoryToolSearch { .. }
                 | Request::MemoryToolGet { .. }
@@ -792,6 +807,11 @@ impl std::fmt::Debug for Request {
                 .finish_non_exhaustive(),
             Request::MemoryRefresh { .. } => f.write_str("MemoryRefresh { .. }"),
             Request::MemoryProblems => f.write_str("MemoryProblems"),
+            Request::MemoryChangesSince { cursor, limit } => f
+                .debug_struct("MemoryChangesSince")
+                .field("cursor", cursor)
+                .field("limit", limit)
+                .finish(),
             Request::ApprovalsShadowReport { since_days, from, to } => f
                 .debug_struct("ApprovalsShadowReport")
                 .field("since_days", since_days)

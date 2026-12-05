@@ -173,6 +173,11 @@ impl Db {
 
     /// Projeyi ekler veya günceller (kimliğe göre).
     pub fn upsert_project(&self, p: &ProjectInfo) -> Result<()> {
+        // Göreli katalog yolu yalnız burada (katalogdan gelen satır güncellemesi) kabul edilir;
+        // sürücüsüz kök, `..`, UNC ve kasa ilişkisi yine reddedilir.
+        if catalog_path_hits_vault(&p.path) {
+            anyhow::bail!("proje yolu hafıza kasasını kapsayamaz: kasanın kendisi, içi ya da üst dizini seçilemez");
+        }
         let conn = self.conn()?;
         conn.execute(
             "INSERT INTO projects(id, name, path, aliases_json, description, last_active_at, path_key)
@@ -217,6 +222,11 @@ impl Db {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut report = crate::ipc::CatalogImportReport::default();
         for seed in seeds {
+            // Kasayı kapsayan/kasa içi yollar proje olarak kaydedilmez (sessizce atlanır).
+            if catalog_path_hits_vault(&seed.path) {
+                tracing::warn!("katalog girdisi hafıza kasasıyla ilişkili yol nedeniyle atlandı");
+                continue;
+            }
             let existing: Option<String> = tx
                 .query_row(
                     "SELECT id FROM projects WHERE path_key = ?1 ORDER BY id LIMIT 1",
@@ -424,6 +434,9 @@ impl Db {
 
     /// Yola göre projeyi bulur, yoksa tek işlemde ekler. Dönen: (proje, yeni mi).
     pub fn find_or_insert_project(&self, info: &ProjectInfo) -> Result<(ProjectInfo, bool)> {
+        if project_path_hits_vault(&info.path) {
+            anyhow::bail!("proje yolu geçersiz: düz yerel sürücü yolu olmalı, hafıza kasasıyla ilişkili olamaz");
+        }
         let key = normalized_project_path(&info.path);
         let mut conn = self.conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1148,6 +1161,28 @@ fn engine_parse(s: &str) -> Result<EngineId> {
         "agy" => EngineId::Agy,
         other => return Err(anyhow!("bilinmeyen motor: {other}")),
     })
+}
+
+/// Proje yolu çalışma alanı olamaz mı: düz yerel sürücü yolu değil ya da kasayla ilişkili
+/// (fail-closed). Göreli, sürücüsüz kökü olan ve `..` içeren yollar kabul edilmez.
+pub fn project_path_hits_vault(path: &str) -> bool {
+    !crate::policy::is_plain_local_path(std::path::Path::new(path))
+        || crate::policy::workspace_path_forbidden(std::path::Path::new(path))
+}
+
+/// Katalog girdisi için: mutlak yollar `project_path_hits_vault` kuralına tabidir; katalog
+/// fikstürlerindeki göreli yollar (`workspace/x`) kabul edilir, ama sürücüsüz kök, sürücü öneki,
+/// UNC, `..` ve `:` içeren ya da kasayla ilişkili göreli yollar reddedilir.
+pub fn catalog_path_hits_vault(path: &str) -> bool {
+    use std::path::Component;
+    let p = std::path::Path::new(path);
+    if p.is_absolute() {
+        return project_path_hits_vault(path);
+    }
+    p.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+        || path.contains(':')
+        || path.starts_with(['\\', '/'])
+        || crate::policy::path_is_vault_or_related(p)
 }
 
 #[cfg(test)]

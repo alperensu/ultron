@@ -16,6 +16,9 @@ const WAKE_EVENTS = new Set([
   "memory_item_changed", "memory_suggestion_created", "memory_suggestion_resolved", "memory_index_status_changed",
 ]);
 
+/** Değişim günlüğü yoklama aralığı (Hafıza ekranı açıkken). */
+const CHANGE_POLL_MS = 3000;
+
 const INDEX_NOTE: Record<Exclude<MemoryIndexStatus, "ready">, string> = {
   rebuilding: "Hafıza dizini yeniden kuruluyor; arama sonuçları eksik olabilir.",
   degraded: "Hafıza dizini güncel değil; arama sonuçları eksik olabilir. “Hafızayı yenile” dizini düzeltir.",
@@ -57,10 +60,34 @@ export function MemoryBoard() {
     }));
     // Yeniden bağlanınca liste ve öneriler taze okunur.
     track(bridge.onDaemonState((state) => { if (!disposed && state.state === "ready") bump(); }));
+    // Kalıcı değişim günlüğü yoklaması: arka plan önerisi, Telegram kararı ve dış değişiklik
+    // elle yenilemeden görünür. Hata (bağlantı yok) sessizce atlanır; bağlanınca yeniden denenir.
+    let cursor: number | undefined;
+    let polling = false;
+    const poll = async () => {
+      if (disposed || polling || document.hidden) return;
+      polling = true;
+      try {
+        const page = await bridge.memoryChangesSince(cursor);
+        if (disposed) return;
+        const first = cursor === undefined;
+        cursor = page.next_cursor;
+        // Taban çizgisi ilk kez alınınca bir kez yeniden okunur: ilk yükleme ile taban arasında
+        // (veya ilk yoklama hatasından sonra) düşen değişiklik tabana gömülüp görünmez kalmasın.
+        if (first || page.changes.length > 0) bump();
+      } catch {
+        /* sonraki turda yeniden denenir */
+      } finally {
+        polling = false;
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), CHANGE_POLL_MS);
     const onFocus = () => bump();
     window.addEventListener("focus", onFocus);
     return () => {
       disposed = true;
+      window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);
       off.forEach((unsubscribe) => unsubscribe());
     };

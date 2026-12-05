@@ -5,6 +5,7 @@
 import type {
   BridgeError,
   MemoryCaptureArgs,
+  MemoryChangePage,
   MemoryDeleteArgs,
   MemoryIndexStatus,
   MemoryItemDetail,
@@ -30,6 +31,8 @@ export interface FakeMemoryOptions {
   indexStatus?: MemoryIndexStatus;
   /** Son taramada çakışma/karantinaya alınmış dosyalar (verilirse tarama yapılmış sayılır). */
   problems?: MemoryProblem[];
+  /** Yalnız e2e: bu süre sonra arka planda yeni öneriler oluşur (elle yenileme olmadan görünmeli). */
+  suggestionsAfter?: { delayMs: number; items: MemorySuggestion[] };
   /** Yalnız e2e: ilk düzenleme isteğinden hemen önce nota dışarıdan düzenleme gelmiş gibi sürümü artırır. */
   externalEditBeforeFirstUpdate?: boolean;
 }
@@ -50,6 +53,8 @@ export interface FakeMemoryControl {
   setProblems(items: MemoryProblem[]): void;
   /** Sonraki "tarama" bütçeyi aşmış (eksik) olarak yayınlanır; yenileme ile geçerli olur. */
   setScanComplete(complete: boolean): void;
+  /** Arka planda yeni öneri oluşmuş gibi ekler ve değişim günlüğüne yazar. */
+  addSuggestion(item: MemorySuggestion): void;
 }
 
 const CONFLICT = "hafıza kaydı çakışması (revision/hash uyuşmuyor)";
@@ -81,6 +86,10 @@ export function createFakeMemory(
   let pendingProblems: MemoryProblem[] | null = null;
   let scanComplete = true;
   let pendingScanComplete: boolean | null = null;
+  const changeLog: Array<{ cursor: number; item_id: string | null; suggestion_id: string | null; kind: string }> = [];
+  const record = (kind: string, item_id: string | null, suggestion_id: string | null) => {
+    changeLog.push({ cursor: changeLog.length + 1, item_id, suggestion_id, kind });
+  };
   let externalEditPending = opts?.externalEditBeforeFirstUpdate === true;
 
   const newId = () => `00000000-0000-4000-8000-${String(++sequence).padStart(12, "0")}`;
@@ -179,6 +188,11 @@ export function createFakeMemory(
       note.item.title = title;
       note.item.revision += 1;
       note.item.updated_at = now();
+      record("external_change", id, null);
+    },
+    addSuggestion(item) {
+      suggestions.set(item.id, structuredClone(item));
+      record("suggestion_created", null, item.id);
     },
     setProblems(items) {
       pendingProblems = structuredClone(items);
@@ -188,8 +202,14 @@ export function createFakeMemory(
     },
     addNote(detail) {
       notes.set(detail.item.id, structuredClone(detail));
+      record("created", detail.item.id, null);
     },
   };
+
+  if (opts?.suggestionsAfter) {
+    const { delayMs, items } = opts.suggestionsAfter;
+    setTimeout(() => { for (const item of items) control.addSuggestion(item); }, delayMs);
+  }
 
   return {
     control,
@@ -274,6 +294,7 @@ export function createFakeMemory(
           suggestion.status = status;
           suggestion.decided_at = now();
           suggestion.decided_by = "desktop";
+          record("suggestion_resolved", null, suggestion.id);
           return structuredClone(suggestion);
         };
         if (args.expected_candidate_hash !== suggestion.candidate_hash) return decide("conflict");
@@ -296,6 +317,11 @@ export function createFakeMemory(
         return decide("accepted");
       },
     )),
+    changesSince: (cursor?: number) => exec("memory_changes_since", [cursor], (): MemoryChangePage => {
+      if (cursor === undefined) return { changes: [], next_cursor: changeLog.length };
+      const changes = changeLog.filter((c) => c.cursor > cursor).slice(0, 50).map((c) => ({ ...c, revision: null }));
+      return { changes, next_cursor: changes.at(-1)?.cursor ?? cursor };
+    }),
     problems: () => exec("memory_problems", [], (): MemoryProblemList => ({ scanned_at: scannedAt, items: structuredClone(problemItems), truncated: false, scan_complete: scanComplete })),
     refresh: (requestId: string) => exec("memory_refresh", [requestId], (): MemoryRefreshReport => {
       let changed = 0;

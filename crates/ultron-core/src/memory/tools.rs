@@ -25,6 +25,10 @@ pub const TOOL_SEARCH: &str = "memory_search";
 pub const TOOL_GET: &str = "memory_get";
 /// Tur belirtecinin motor ortamındaki adı (policy kancasıyla aynı kanal).
 pub const TURN_TOKEN_ENV: &str = "ULTRON_TURN_TOKEN";
+/// Daemon boru adı geçersiz kılması (`ipc.rs` ile aynı ad); Codex MCP sunucusu bunu da almalı.
+pub const PIPE_NAME_ENV: &str = "ULTRON_PIPE_NAME";
+/// Ultron kök dizini (`paths.rs` ile aynı ad); daemon konumunu çözer.
+pub const HOME_ENV: &str = "ULTRON_HOME";
 
 /// Tek MCP mesajı (ve sonucu) için üst sınır.
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -329,11 +333,13 @@ pub fn claude_mcp_config(ultron: &Path) -> String {
 }
 
 /// Codex `-c` değerleri (anahtar yolu noktalı; her biri ayrı geçersiz kılma). Yalnız bu sunucu;
-/// belirteç `env_vars` ile üst ortamdan adıyla iletilir, değeri argv'ye girmez.
+/// belirteç `env_vars` ile üst ortamdan adıyla iletilir, değeri argv'ye girmez. Codex yalnız
+/// whitelist'teki değişkenleri MCP stdio sunucusuna geçirir; daemon konumu için yalnız
+/// `ULTRON_HOME` ve `ULTRON_PIPE_NAME` eklenir (tam ortam ya da API anahtarı geçmez).
 pub fn codex_overrides(ultron: &Path) -> Vec<String> {
     let command = toml::Value::String(ultron.to_string_lossy().into_owned());
     let args = toml::Value::Array(vec![toml::Value::String(SUBCOMMAND.into())]);
-    let env_vars = toml::Value::Array(vec![toml::Value::String(TURN_TOKEN_ENV.into())]);
+    let env_vars = toml::Value::Array(codex_forwarded_env().into_iter().map(|v| toml::Value::String(v.into())).collect());
     vec![
         format!("mcp_servers.{SERVER_NAME}.command={command}"),
         format!("mcp_servers.{SERVER_NAME}.args={args}"),
@@ -342,6 +348,11 @@ pub fn codex_overrides(ultron: &Path) -> Vec<String> {
         format!("mcp_servers.{SERVER_NAME}.env={{}}"),
         format!("mcp_servers.{SERVER_NAME}.tool_timeout_sec=30"),
     ]
+}
+
+/// Codex'in MCP sunucusuna ad ile ileteceği tam değişken listesi (sıra sabit).
+pub fn codex_forwarded_env() -> [&'static str; 3] {
+    [TURN_TOKEN_ENV, HOME_ENV, PIPE_NAME_ENV]
 }
 
 /// `codex mcp add --help` çıktısı, sunucuyu bildirmek için gereken yetenekleri taşıyor mu?
@@ -419,6 +430,28 @@ mod tests {
         assert!(codex_overrides(bin).contains(&"mcp_servers.ultron_memory.env={}".to_string()));
         assert!(!codex_supports_memory_server("Usage: codex mcp add"));
         assert!(codex_list_has_server(r#"[{"name":"ultron_memory"}]"#));
+    }
+
+    #[test]
+    fn codex_env_vars_forward_only_turn_token_and_daemon_location() {
+        let bin = Path::new(r"C:\bin\ultron.exe");
+        let env_line = codex_overrides(bin)
+            .into_iter()
+            .find(|o| o.starts_with("mcp_servers.ultron_memory.env_vars="))
+            .expect("env_vars geçersiz kılması yok");
+        assert_eq!(
+            env_line,
+            r#"mcp_servers.ultron_memory.env_vars=["ULTRON_TURN_TOKEN", "ULTRON_HOME", "ULTRON_PIPE_NAME"]"#
+        );
+        assert_eq!(codex_forwarded_env(), [TURN_TOKEN_ENV, HOME_ENV, PIPE_NAME_ENV]);
+        assert_eq!(codex_forwarded_env().len(), 3);
+        // Tam ortam, API anahtarları ve ek değişkenler yalnız bu üç adla sınırlıdır.
+        for forbidden in ["PATH", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "USERPROFILE", "LOCALAPPDATA"] {
+            assert!(!env_line.contains(&format!("\"{forbidden}\"")), "{forbidden} iletilmemeli");
+        }
+        // Claude yapılandırması ortamı devralır; ek değişken eklenmez.
+        let claude: Value = serde_json::from_str(&claude_mcp_config(bin)).unwrap();
+        assert_eq!(claude["mcpServers"][SERVER_NAME]["env"].as_object().unwrap().len(), 1);
     }
 
     #[test]

@@ -20,17 +20,24 @@ function setup(memory: FakeBridgeOptions["memory"], extra: FakeBridgeOptions = {
 }
 
 const callsOf = (bridge: FakeBridge, cmd: string) => bridge.calls.filter((call) => call.cmd === cmd);
+/** İlk yükleme + taban yoklaması + taban sonrası tek yeniden okuma bitene dek bekler. */
+async function settled(bridge: FakeBridge) {
+  await waitFor(() => expect(callsOf(bridge, "memory_changes_since").length).toBeGreaterThanOrEqual(1));
+  await waitFor(() => expect(callsOf(bridge, "memory_list").length).toBeGreaterThanOrEqual(2));
+  await screen.findByText(/not gösteriliyor/);
+}
 const detailDialog = () => screen.getByRole("dialog", { name: "Not ayrıntısı" });
 
 it("lists_notes_virtualized_pages_and_opens_detail_with_receipt_source", async () => {
   const notes = Array.from({ length: 45 }, (_, i) => makeNote(i + 1));
   const { bridge, user } = setup({ notes });
   await screen.findByText("20 not gösteriliyor.");
+  await settled(bridge);
   // Sanallaştırma: yüklenen 20 satırın yalnız görünen aralığı DOM'da.
   expect(screen.getAllByRole("listitem").length).toBeLessThan(20);
-  await user.click(screen.getByRole("button", { name: "Daha fazla not" }));
+  await user.click(await screen.findByRole("button", { name: "Daha fazla not" }));
   await screen.findByText("40 not gösteriliyor.");
-  expect(callsOf(bridge, "memory_list").map((call) => (call.args[0] as { cursor?: string }).cursor)).toEqual([undefined, "20"]);
+  expect(callsOf(bridge, "memory_list").slice(-2).map((call) => (call.args[0] as { cursor?: string }).cursor)).toEqual([undefined, "20"]);
   await user.click(screen.getByRole("button", { name: /Örnek not 45/ }));
   const dialog = await screen.findByRole("dialog", { name: "Not ayrıntısı" });
   expect(await within(dialog).findByLabelText("Not metni (düz metin)")).toHaveTextContent("Örnek gövde 45");
@@ -503,10 +510,12 @@ it("paging_is_locked_while_a_new_query_loads_and_never_sends_an_old_cursor", asy
   const notes = Array.from({ length: 45 }, (_, i) => makeNote(i + 1, { memory_type: i % 2 ? "rule" : "user" }));
   const { bridge, user } = setup({ notes });
   await screen.findByText("20 not gösteriliyor.");
+  await settled(bridge);
   expect(screen.getByRole("button", { name: "Daha fazla not" })).toBeEnabled();
+  const base = callsOf(bridge, "memory_list").length;
   const release = bridge.memory.hold("memory_list");
   await user.selectOptions(screen.getByLabelText("Tür"), "rule");
-  await waitFor(() => expect(callsOf(bridge, "memory_list")).toHaveLength(2));
+  await waitFor(() => expect(callsOf(bridge, "memory_list")).toHaveLength(base + 1));
   // Yeni sorgunun ilk sayfası gelmeden eski imleçle sayfalama yapılamaz.
   expect(screen.queryByRole("button", { name: "Daha fazla not" })).toBeNull();
   await act(async () => { release(); });
@@ -552,4 +561,63 @@ it("trash_retry_reuses_the_request_id_so_a_lost_success_response_reconciles", as
   const ids = callsOf(bridge, "memory_delete").map((call) => (call.args[0] as { request_id: string }).request_id);
   expect(ids).toHaveLength(2);
   expect(ids[0]).toBe(ids[1]);
+});
+
+// --- Değişim günlüğü yoklaması (C4) ---
+it("change_poll_shows_a_new_background_suggestion_without_manual_refresh", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    const { bridge } = setup({ notes: [makeNote(1)], suggestions: [] });
+    await screen.findByText("1 not gösteriliyor.");
+    // İlk yoklama taban çizgisidir (imleç yok): liste yeniden okunmaz.
+    await waitFor(() => expect(callsOf(bridge, "memory_changes_since").length).toBe(1));
+    const listCalls = callsOf(bridge, "memory_list").length;
+    expect(screen.queryByText("Örnek öneri 1")).toBeNull();
+    bridge.memory.addSuggestion(makeSuggestion(1));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3100); });
+    expect(await screen.findByText("Örnek öneri 1")).toBeInTheDocument();
+    expect(callsOf(bridge, "memory_list").length).toBeGreaterThan(listCalls);
+    expect(callsOf(bridge, "memory_changes_since")[1]!.args[0]).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("change_poll_survives_outage_and_reconciles_after_reconnect", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    const { bridge } = setup({ notes: [makeNote(1)], suggestions: [] });
+    await screen.findByText("1 not gösteriliyor.");
+    await waitFor(() => expect(callsOf(bridge, "memory_changes_since").length).toBe(1));
+    bridge.memory.fail("memory_changes_since", { kind: "daemon_unavailable", message: "servis kapalı" } as never);
+    bridge.memory.addSuggestion(makeSuggestion(2));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3100); });
+    expect(screen.queryByText("Örnek öneri 2")).toBeNull();
+    bridge.memory.fail("memory_changes_since", null);
+    await act(async () => { bridge.emitDaemonState({ state: "ready" }); });
+    expect(await screen.findByText("Örnek öneri 2")).toBeInTheDocument();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("change_arriving_before_the_baseline_cursor_is_not_lost", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    const bridge = createFakeBridge({ memory: { notes: [makeNote(1)], suggestions: [] } });
+    // Taban yoklamasının yanıtı tutulur; değişiklik, taban imleci okunduktan sonra ama
+    // yanıt ulaşmadan önce düşer ve tabana gömülür.
+    const release = bridge.memory.hold("memory_changes_since");
+    const store = createAppStore(bridge);
+    render(<StoreProvider value={store}><QuickCaptureProvider><MemoryBoard /></QuickCaptureProvider></StoreProvider>);
+    await screen.findByText("1 not gösteriliyor.");
+    await waitFor(() => expect(callsOf(bridge, "memory_changes_since").length).toBe(1));
+    await screen.findByText("Henüz öneri yok", { exact: false }).catch(() => undefined);
+    bridge.memory.addSuggestion(makeSuggestion(3));
+    // Yeniden bakış: taban sonucu değişikliği içermiyor (hesaplama tutma öncesinde yapıldı).
+    await act(async () => { release(); });
+    expect(await screen.findByText("Örnek öneri 3")).toBeInTheDocument();
+  } finally {
+    vi.useRealTimers();
+  }
 });

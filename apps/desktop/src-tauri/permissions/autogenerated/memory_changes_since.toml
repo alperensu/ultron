@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-memory-changes-since"
+description = "Enables the memory_changes_since command without any pre-configured scope."
+commands.allow = ["memory_changes_since"]
+
+[[permission]]
+identifier = "deny-memory-changes-since"
+description = "Denies the memory_changes_since command without any pre-configured scope."
+commands.deny = ["memory_changes_since"]

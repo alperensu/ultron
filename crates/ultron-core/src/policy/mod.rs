@@ -16,7 +16,7 @@ use crate::Paths;
 
 pub use command::normalize_shell;
 pub use rules::{
-    evaluate, is_delete_like, path_is_inside_vault, path_is_vault_or_related, protect_vault_root,
+    evaluate, is_delete_like, path_is_inside_vault, is_plain_local_path, path_is_vault_or_related, protect_vault_root, workspace_path_forbidden,
     reset_vault_roots_for_tests, shell_is_recursive_or_destructive, shell_path_candidates, shell_path_candidates_flagged, tool_is_recursive, tool_path_candidates,
     tool_shell_commands,
 };

@@ -352,7 +352,7 @@ fn protected_path(text: &str) -> bool {
     text.split(['/', '\\']).any(|segment| {
         let seg = segment.to_ascii_lowercase();
         matches!(seg.as_str(), ".ultron" | ".git" | ".ssh" | ".claude" | ".codex" | ".gnupg"
-            | "config.toml" | "policy.toml" | "approver" | "approver.token" | "token")
+            | "config.toml" | "policy.toml" | "approver" | "approver.token" | "approver-token" | "token" | "harness-brain")
     })
 }
 
@@ -967,6 +967,14 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Approval> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_path_covers_real_token_file_names_and_vault_directory() {
+        for name in ["run/approver-token", r"run\approver.token", r"C:\u\harness-brain\notes.md", "x/token"] {
+            assert!(super::protected_path(name), "{name}");
+        }
+        assert!(!super::protected_path("proje/src/main.rs"));
+    }
 
     #[test]
     fn telegram_filter_keeps_unknown_elevation_admin_and_ambiguous_actions_local() {

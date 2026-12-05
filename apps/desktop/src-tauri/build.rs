@@ -38,6 +38,7 @@ fn main() {
             "memory_resolve_suggestion",
             "memory_refresh",
             "memory_problems",
+            "memory_changes_since",
         ]),
     ))
     .expect("tauri derleme betiği başarısız");

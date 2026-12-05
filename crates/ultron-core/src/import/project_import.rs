@@ -198,6 +198,11 @@ async fn import_one(
         }
     };
 
+    // Kasa ilişkili ya da düz yerel sürücü yolu olmayan proje kaydedilmez (içe aktarma sürer).
+    if crate::db::project_path_hits_vault(&item.path) {
+        row.note_status = "atlandı (kasa ilişkili ya da yerel olmayan yol)".into();
+        return Ok(row);
+    }
     // Proje kaydı: katalog girdileri katalog kuralıyla, diğerleri yalnız yoksa eklenir.
     let project_id = if let Some((cname, cdesc)) = &item.catalog {
         db.upsert_catalog_projects(&[crate::projects::ProjectSeed {

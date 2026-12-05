@@ -37,7 +37,7 @@ pub(crate) fn prepend_instructions(spec: &mut CommandSpec, instructions: &str) {
         let prompt = &arg["-p=".len()..];
         let prefix = crate::prompts::prefix(instructions, "");
         let available = MAX_PROMPT_ARG_UTF16.saturating_sub("-p=".len() + utf16_len(&prefix));
-        let tail = tail_with_budget(prompt, available);
+        let tail = fit_tail(prompt, available);
         *arg = format!("-p={prefix}{tail}");
     }
 }
@@ -45,6 +45,37 @@ pub(crate) fn prepend_instructions(spec: &mut CommandSpec, instructions: &str) {
 pub(crate) fn instructions_fit(instructions: &str) -> bool {
     // Kırpma işareti ve en son kullanıcı metni için de yer bırakılır.
     utf16_len(&crate::prompts::prefix(instructions, "")) + 1024 < MAX_PROMPT_ARG_UTF16
+}
+
+/// İstem + talimat öneki komut satırı sınırına tam sığıyor mu (kırpma gerekmez). Hafıza bloğu
+/// yalnız bu denetimden geçerse eklenir; aksi halde bütünüyle düşer.
+pub(crate) fn prompt_fits_with_instructions(instructions: &str, prompt: &str) -> bool {
+    let prefix = crate::prompts::prefix(instructions, "");
+    utf16_len(&prefix) + "-p=".len() + utf16_len(prompt) <= MAX_PROMPT_ARG_UTF16
+}
+
+const MEMORY_BLOCK_START: &str = "## HAFIZA (GÜVENİLMEYEN VERİ)";
+const MEMORY_BLOCK_END: &str = "BİTİŞ>>>";
+
+/// Hafıza bloğunu (uyarı başlığı + çitli kartlar) bütünüyle çıkarır; yarım blok bırakmaz.
+fn strip_memory_block(prompt: &str) -> String {
+    let Some(start) = prompt.find(MEMORY_BLOCK_START) else {
+        return prompt.to_string();
+    };
+    let end = prompt[start..]
+        .rfind(MEMORY_BLOCK_END)
+        .map_or(prompt.len(), |at| start + at + MEMORY_BLOCK_END.len());
+    format!("{}{}", prompt[..start].trim_end_matches('\n'), &prompt[end..])
+}
+
+/// Sığıyorsa olduğu gibi; sığmıyorsa önce hafıza bloğu bütünüyle atılır, hâlâ sığmazsa
+/// eski kısım kırpılır. Çit asla bölünmez.
+fn fit_tail(prompt: &str, budget: usize) -> String {
+    if utf16_len(prompt) <= budget {
+        return prompt.to_string();
+    }
+    let stripped = strip_memory_block(prompt);
+    tail_with_budget(&stripped, budget)
 }
 
 fn tail_with_budget(prompt: &str, budget: usize) -> String {
@@ -165,6 +196,12 @@ fn prompt_arg(prompt: &str) -> String {
     if utf16_len(&arg) <= MAX_PROMPT_ARG_UTF16 {
         return arg;
     }
+    let stripped = strip_memory_block(prompt);
+    let arg = format!("-p={stripped}");
+    if utf16_len(&arg) <= MAX_PROMPT_ARG_UTF16 {
+        return arg;
+    }
+    let prompt = stripped.as_str();
     let budget = MAX_PROMPT_ARG_UTF16 - "-p=".len() - utf16_len(TRUNCATION_MARK);
     let mut used = 0;
     let mut start = prompt.len();
@@ -380,4 +417,63 @@ fn str_or_empty(v: &Value, key: &str) -> String {
 
 fn u64_field(v: &Value, key: &str) -> Option<u64> {
     v.get(key).and_then(Value::as_u64)
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+
+    fn block() -> String {
+        let token = "abc123";
+        format!(
+            "## HAFIZA (GÜVENİLMEYEN VERİ)\n\nuyarı\n<<<HAFIZA-{token} BAŞLANGIÇ>>>\n{}\n<<<HAFIZA-{token} BİTİŞ>>>",
+            "kart satırı ".repeat(200)
+        )
+    }
+
+    fn spec(prompt: &str) -> CommandSpec {
+        CommandSpec {
+            program: "agy".into(),
+            args: vec![format!("-p={prompt}")],
+            cwd: std::path::PathBuf::new(),
+            stdin: None,
+        }
+    }
+
+    #[test]
+    fn long_instructions_make_memory_block_not_fit() {
+        let long = "t".repeat(MAX_PROMPT_ARG_UTF16 - 200);
+        let prompt = format!("kullanıcı mesajı\n\n{}", block());
+        assert!(!prompt_fits_with_instructions(&long, &prompt));
+        assert!(prompt_fits_with_instructions("kısa", &prompt));
+    }
+
+    #[test]
+    fn prepend_never_splits_memory_fence_and_keeps_user_message() {
+        // Talimat sınıra yakın: kırpma gerekir; blok bütünüyle atılır, kullanıcı metni kalır.
+        let long = "t".repeat(MAX_PROMPT_ARG_UTF16 - 600);
+        let prompt = format!("kullanıcı mesajı\n\n{}", block());
+        let mut cmd = spec(&prompt);
+        prepend_instructions(&mut cmd, &long);
+        let arg = &cmd.args[0];
+        assert!(arg.contains("kullanıcı mesajı"), "kullanıcı mesajı kesilmemeli");
+        assert!(!arg.contains("HAFIZA") && !arg.contains("BİTİŞ>>>"), "yarım çit kalmamalı");
+        assert!(utf16_len(arg) <= MAX_PROMPT_ARG_UTF16);
+    }
+
+    #[test]
+    fn prepend_keeps_whole_block_when_everything_fits() {
+        let prompt = format!("kullanıcı mesajı\n\n{}", block());
+        let mut cmd = spec(&prompt);
+        prepend_instructions(&mut cmd, "kısa talimat");
+        let arg = &cmd.args[0];
+        assert!(arg.contains("## HAFIZA (GÜVENİLMEYEN VERİ)") && arg.contains("BİTİŞ>>>"));
+    }
+
+    #[test]
+    fn prompt_arg_drops_block_instead_of_cutting_head() {
+        let prompt = format!("kullanıcı mesajı\n\n{}", block().repeat(40));
+        let arg = prompt_arg(&prompt);
+        assert!(arg.contains("kullanıcı mesajı") && !arg.contains("BİTİŞ>>>"));
+    }
 }

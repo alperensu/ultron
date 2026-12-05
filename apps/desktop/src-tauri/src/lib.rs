@@ -101,6 +101,7 @@ pub fn run() {
             commands::memory_resolve_suggestion,
             commands::memory_refresh,
             commands::memory_problems,
+            commands::memory_changes_since,
         ])
         .build(tauri::generate_context!())
         .expect("Tauri uygulaması başlatılamadı")

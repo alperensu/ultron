@@ -218,9 +218,9 @@ impl DaemonApplication {
         Ok(accepted)
     }
 
-    async fn submit_local(&self, request: SubmitUserMessage) -> Result<(AcceptedTurn, i64), GatewayError> {
+    async fn submit_local(&self, request: SubmitUserMessage, allow_project_scope: bool) -> Result<(AcceptedTurn, i64), GatewayError> {
         let mut generations = self.registrations.lock().await;
-        let (accepted, cursor) = self.service.submit_local_with_cursor(request)?;
+        let (accepted, cursor) = self.service.submit_local_scoped(request, allow_project_scope)?;
         Ok((self.accepted(accepted, &mut generations)?, cursor))
     }
 
@@ -440,6 +440,8 @@ struct State {
     memory: Option<Arc<MemoryService>>,
     /// İçe aktarma/silme işlemleri tek seferde bir tane çalışır.
     import_lock: tokio::sync::Mutex<()>,
+    /// Kullanıcı ev dizini: `Send` cwd'si buysa motor çalışma alanında çalışır (kasa denetimi atlanır).
+    user_home: std::path::PathBuf,
 }
 
 /// Yalnız testlerde `home` geçersiz kılmasını açar (üretimde her zaman USERPROFILE).
@@ -672,6 +674,24 @@ mod desktop_management_tests {
     }
 }
 
+/// Hafıza kasası içindeki bir dosya katalog olarak okunamaz (ham ve kanonik biçim).
+fn reject_vault_file(path: &Path) -> Result<()> {
+    if ultron_core::policy::path_is_inside_vault(path)
+        || std::fs::canonicalize(path).is_ok_and(|c| ultron_core::policy::path_is_inside_vault(&c))
+    {
+        return Err(anyhow!("hafıza kasası içindeki dosya katalog olarak okunamaz"));
+    }
+    Ok(())
+}
+
+/// Çalışma dizini kasanın kendisi, içi ya da atası olamaz (motor yazma alanına kasa girer).
+fn reject_vault_cwd(cwd: &Path) -> Result<()> {
+    if ultron_core::policy::workspace_path_forbidden(cwd) {
+        return Err(anyhow!("çalışma dizini geçersiz: düz yerel sürücü yolu olmalı; hafıza kasasının kendisi, içi ya da üst dizini seçilemez"));
+    }
+    Ok(())
+}
+
 fn reject_remote_path(path: &str) -> Result<()> {
     if ultron_core::import::discovery::is_remote_or_verbatim(path) {
         return Err(anyhow!("UNC ve verbatim biçimli yollar kabul edilmez"));
@@ -769,12 +789,12 @@ pub fn recover_interrupted(db: &Db, log: &EventLog) -> Result<usize> {
 /// - `agy` / `claude-haiku`: yalnız o motor (etkin değilse özetleyici yok).
 /// - `none`: özetleyici yok.
 ///
-/// Özetleyiciler kullanıcı projelerinden ayrı `run\summarizer` dizininde (salt okunur kipte) çalışır.
+/// Özetleyiciler kullanıcı projelerinden ve `run` (belirteçler) dizininden ayrı, boş `summarizer-work` dizininde (salt okunur kipte) çalışır.
 pub fn select_summarizer(paths: &Paths, cfg: &Config) -> Result<Box<dyn Summarizer>> {
     let enabled = |id: EngineId| cfg.engines.iter().find(|e| e.id == id && e.enabled);
     let (agy, claude) = (enabled(EngineId::Agy), enabled(EngineId::Claude));
     let dir = || -> Result<std::path::PathBuf> {
-        let dir = paths.run.join("summarizer");
+        let dir = paths.root.join("summarizer-work");
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("özetleyici dizini oluşturulamadı: {}", dir.display()))?;
         Ok(dir)
@@ -855,6 +875,9 @@ async fn start_inner(config: ServerConfig, deps: ServerDependencies) -> Result<S
     sys::write_private_file(&ipc::token_path(&paths), token.as_bytes())?;
     let approver_token = sys::random_token()?;
     sys::write_private_file(&ipc::approver_token_path(&paths), approver_token.as_bytes())?;
+    // Günlük/yayın maskesi: bu iki sır hiçbir olay metninde açıkta kalmaz.
+    ultron_core::turn_grant::protect_static_secret(&token);
+    ultron_core::turn_grant::protect_static_secret(&approver_token);
 
     let sid = sys::current_user_sid()?;
     let sd = sys::SecurityDescriptor::owner_only(&sid, "GA")?;
@@ -867,13 +890,15 @@ async fn start_inner(config: ServerConfig, deps: ServerDependencies) -> Result<S
         .with_summarizer(summarizer));
     let settings = Arc::new(RwLock::new(cfg.telegram.clone()));
     let memory = build_memory(&paths, &cfg, &db, &settings).await;
+    // Kasa açılamadıysa önceki dizinden prompt'a not enjekte edilmez.
+    manager.set_memory_prompt_enabled(memory.is_some());
     let presence = Arc::new(DesktopPresence::new(deps.clock.clone()));
     let pending = Arc::new(Mutex::new(HashMap::new()));
     let registrations = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let service = Arc::new(TurnService::new(TurnServiceDependencies {
         manager: manager.clone(), db: db.clone(), log: log.clone(), paths: paths.clone(), config: cfg.clone(),
         telegram: settings.clone(), bot_id: None,
-        user_home: deps.user_home,
+        user_home: deps.user_home.clone(),
         executor: Arc::new(SessionExecutor { manager: manager.clone(), pending: pending.clone() }),
         resolver: Arc::new(approvals::SharedToolApprovalResolver::new(approvals.clone(), settings.clone())),
         approvals: approvals.clone(), quota: deps.quota.clone(), presence: presence.clone(), keep: keep.clone(),
@@ -916,6 +941,7 @@ async fn start_inner(config: ServerConfig, deps: ServerDependencies) -> Result<S
         approvals,
         memory: memory.clone(),
         import_lock: tokio::sync::Mutex::new(()),
+        user_home: deps.user_home.clone(),
     });
 
     let cancel = CancellationToken::new();
@@ -1105,8 +1131,20 @@ async fn memory_maintenance_loop(
 
 /// Hafıza isteğini servise yönlendirir; yetki çağıranda (`dispatch`) denetlenmiştir.
 async fn memory_dispatch(st: &State, request: Request) -> Result<Value, MemoryError> {
-    let svc = st.memory.as_ref().ok_or(MemoryError::Unavailable)?;
     let json = |v: serde_json::Result<Value>| v.map_err(|_| MemoryError::Unavailable);
+    // Onay gölge raporu yalnız DB okur; hafıza servisi (kasa) kapalı olsa da çalışır.
+    if let Request::ApprovalsShadowReport { since_days, from, to } = &request {
+        let db = st.db.clone();
+        let (since_days, from, to) = (*since_days, from.clone(), to.clone());
+        let report = tokio::task::spawn_blocking(move || {
+            ultron_core::shadow_report::report_from_db(&db, since_days, from.as_deref(), to.as_deref(), chrono::Utc::now())
+        })
+        .await
+        .map_err(|_| MemoryError::Unavailable)?
+        .map_err(|_| MemoryError::InvalidRequest)?;
+        return json(serde_json::to_value(report));
+    }
+    let svc = st.memory.as_ref().ok_or(MemoryError::Unavailable)?;
     match request {
         Request::MemoryList { cursor, limit, project, memory_type } => {
             json(serde_json::to_value(svc.list(cursor, limit, project, memory_type).await?))
@@ -1129,9 +1167,7 @@ async fn memory_dispatch(st: &State, request: Request) -> Result<Value, MemoryEr
         ),
         Request::MemoryRefresh { request_id } => json(serde_json::to_value(svc.refresh(request_id).await?)),
         Request::MemoryProblems => json(serde_json::to_value(svc.problems().await?)),
-        Request::ApprovalsShadowReport { since_days, from, to } => {
-            json(serde_json::to_value(svc.shadow_report(since_days, from, to).await?))
-        }
+        Request::MemoryChangesSince { cursor, limit } => json(serde_json::to_value(svc.changes_since(cursor, limit).await?)),
         Request::MemoryToolSearch { token, query, limit } => {
             json(serde_json::to_value(svc.memory_search(&token, query, limit).await?))
         }
@@ -1426,6 +1462,7 @@ async fn dispatch(
         | Request::MemoryResolveSuggestion { .. }
         | Request::MemoryRefresh { .. }
         | Request::MemoryProblems
+        | Request::MemoryChangesSince { .. }
         | Request::ApprovalsShadowReport { .. }
         | Request::MemoryToolSearch { .. }
         | Request::MemoryToolGet { .. }) => {
@@ -1659,6 +1696,10 @@ async fn dispatch(
             Ok(Flow::Continue)
         }
         Request::ImportCatalog { path } => {
+            // Katalog proje adlarını değiştirebilir; ad hafıza kapsamını belirler: requester yapamaz.
+            require_approver(auth)?;
+            reject_remote_path(&path)?;
+            reject_vault_file(Path::new(&path))?;
             let md = read_catalog_file(Path::new(&path)).await?;
             let report = ultron_core::projects::import_catalog(&st.db, &md)?;
             ok(writer, serde_json::to_value(report)?).await?;
@@ -1783,11 +1824,40 @@ async fn dispatch(
             if let Some(id) = &project_id {
                 anyhow::ensure!(st.db.get_project(id)?.is_some(), "proje bulunamadı: {id}");
             }
+            // Projeye bağlı mevcut sohbete örtük proje mirası da kapsamı belirler: onaylayıcı gerekir.
+            if project_id.is_none()
+                && let Some(existing) = chat_id.as_deref()
+                && st.db.get_chat(existing)?.is_some_and(|chat| chat.project_id.is_some())
+            {
+                anyhow::ensure!(
+                    auth.role == ConnectionRole::Approver,
+                    "bu sohbet bir projeye bağlı: mesajı yalnız masaüstü uygulaması (onaylayıcı) gönderebilir"
+                );
+            }
+            // Biçim denetimi dosya sistemi çağrısından ÖNCE (UNC/aygıt yolu ağ erişimi tetiklemesin).
+            if !cwd.is_empty() && !ultron_core::policy::is_plain_local_path(Path::new(&cwd)) {
+                return Err(anyhow!("çalışma dizini geçersiz: düz yerel sürücü yolu olmalı (UNC ve aygıt yolları kabul edilmez)"));
+            }
+            let home_like = !cwd.is_empty()
+                && std::fs::canonicalize(&cwd).ok().zip(std::fs::canonicalize(&st.user_home).ok()).is_some_and(|(a, b)| a == b);
+            if !cwd.is_empty() && !home_like {
+                reject_vault_cwd(Path::new(&cwd))?;
+            }
+            let bound = match (&project_id, chat_id.as_deref()) {
+                (Some(id), _) => Some(id.clone()),
+                (None, Some(existing)) => st.db.get_chat(existing)?.and_then(|chat| chat.project_id),
+                _ => None,
+            };
+            if let Some(id) = bound
+                && let Some(project) = st.db.get_project(&id)?
+            {
+                reject_vault_cwd(Path::new(&project.path))?;
+            }
             let mut wake = st.log.subscribe();
             let mut approval_wake = st.approvals.subscribe_global();
             let (accepted, mut last_seq) = st.app.submit_local(SubmitUserMessage {
                 chat_id, cwd: cwd.into(), engine, text, policy, elevated, project_id, origin: TurnOrigin::Local,
-            }).await.map_err(gateway_error)?;
+            }, auth.role == ConnectionRole::Approver).await.map_err(gateway_error)?;
             let chat_id = accepted.chat_id;
             let mut done_rx = accepted.completion;
             ok(writer, json!({"chat_id": chat_id})).await?;
@@ -2136,6 +2206,10 @@ mod tests {
     }
 
     async fn start_with(paths: &Paths, pipe: &str, lines: &[&str]) -> ServerHandle {
+        start_with_cfg(paths, pipe, lines, config_with_agy(false)).await
+    }
+
+    async fn start_with_cfg(paths: &Paths, pipe: &str, lines: &[&str], cfg: Config) -> ServerHandle {
         isolate_test_runtime();
         // Birim testlerinde yalnız sahte CLI çalıştırılır.
         static FAKE: std::sync::Once = std::sync::Once::new();
@@ -2163,7 +2237,7 @@ mod tests {
             paths: paths.clone(),
             pipe_name: pipe.into(),
             // Gerçek agy özetleyicisi testlere sızmasın (ağ çağrısı, 2-10 sn dalgalanma).
-            cfg: config_with_agy(false),
+            cfg,
             engines,
         })
         .await
@@ -2187,6 +2261,19 @@ mod tests {
         let mut client = connect(h).await;
         client.send(&request).await.unwrap();
         next(&mut client).await.unwrap()
+    }
+
+    async fn approver_response(h: &ServerHandle, request: Request) -> Response {
+        let mut client = ipc::Client::connect(h.pipe_name(), h.approver_token()).await.unwrap();
+        client.send(&request).await.unwrap();
+        next(&mut client).await.unwrap()
+    }
+
+    async fn approver_data(h: &ServerHandle, request: Request) -> Value {
+        match approver_response(h, request).await {
+            Response::Ok { data } => data,
+            other => panic!("başarı yanıtı bekleniyordu: {other:?}"),
+        }
     }
 
     async fn data(h: &ServerHandle, request: Request) -> Value {
@@ -2288,10 +2375,10 @@ mod tests {
         let request = Request::ImportCatalog {
             path: file.to_string_lossy().into_owned(),
         };
-        let first = data(&h, request.clone()).await;
+        let first = approver_data(&h, request.clone()).await;
         assert_eq!(first, json!({"imported": 3, "updated": 0}));
         let before = data(&h, Request::ListProjects).await;
-        let second = data(&h, request).await;
+        let second = approver_data(&h, request).await;
         assert_eq!(second, json!({"imported": 0, "updated": 3}));
         assert_eq!(data(&h, Request::ListProjects).await, before);
         let missing = Request::ImportCatalog {
@@ -2303,7 +2390,7 @@ mod tests {
         ));
         std::fs::write(&file, [0xff, 0xfe]).unwrap();
         assert!(matches!(
-            response(
+            approver_response(
                 &h,
                 Request::ImportCatalog {
                     path: file.to_string_lossy().into_owned()
@@ -2313,6 +2400,140 @@ mod tests {
             Response::Error { .. }
         ));
         assert_eq!(data(&h, Request::ListProjects).await, before);
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn import_catalog_requires_approver_and_rejects_vault_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths_in(tmp.path());
+        let h = start_with(&paths, &unique_pipe(), &[STARTED, REPLY, DONE]).await;
+        let file = tmp.path().join("catalog.md");
+        std::fs::write(&file, include_str!("../../ultron-core/tests/fixtures/catalog/projects.md")).unwrap();
+        let request = Request::ImportCatalog { path: file.to_string_lossy().into_owned() };
+        // Requester proje adlarını (hafıza kapsamı) değiştiremez.
+        match response(&h, request.clone()).await {
+            Response::Error { message } => assert!(message.contains("onaylayıcı"), "{message}"),
+            other => panic!("requester reddedilmeliydi: {other:?}"),
+        }
+        assert_eq!(data(&h, Request::ListProjects).await, json!({"projects": []}));
+        // Kasa içindeki dosya katalog olamaz (onaylayıcı bile).
+        let note = paths.default_vault.join("katalog.md");
+        std::fs::write(&note, "# x\n").unwrap();
+        assert!(matches!(
+            approver_response(&h, Request::ImportCatalog { path: note.to_string_lossy().into_owned() }).await,
+            Response::Error { .. }
+        ));
+        // NTFS akımı biçimi (kasa:katalog.md) de kasa dosyası sayılır.
+        let ads = format!("{}:katalog.md", paths.default_vault.display());
+        assert!(matches!(
+            approver_response(&h, Request::ImportCatalog { path: ads }).await,
+            Response::Error { .. }
+        ));
+        assert!(matches!(approver_response(&h, request).await, Response::Ok { .. }));
+        h.shutdown().await;
+    }
+
+    async fn send_error(client: &mut ipc::Client, request: &Request) -> Option<String> {
+        client.send(request).await.unwrap();
+        loop {
+            match next(client).await.unwrap() {
+                Response::Error { message } => return Some(message),
+                Response::Ok { data } if data.get("done").is_some() => return None,
+                _ => {}
+            }
+        }
+    }
+
+    fn send_request(chat: &str, cwd: &Path, project: Option<&str>) -> Request {
+        Request::Send {
+            chat_id: Some(chat.into()),
+            cwd: cwd.to_string_lossy().into_owned(),
+            engine: Some(EngineId::Claude),
+            text: "merhaba".into(),
+            policy: PolicyArg::ReadOnly,
+            elevated: false,
+            project_id: project.map(str::to_string),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_rejects_cwd_that_is_vault_inside_or_ancestor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths_in(tmp.path());
+        let h = start_with(&paths, &unique_pipe(), &[STARTED, REPLY, DONE]).await;
+        let inside = paths.default_vault.join("alt");
+        std::fs::create_dir_all(&inside).unwrap();
+        // Kasa, içi, doğrudan üst dizini (ultron kökü) ve onun da üstü (tmp): hepsi reddedilir.
+        for (n, cwd) in [&paths.default_vault, &inside, &paths.root, &tmp.path().to_path_buf()].into_iter().enumerate() {
+            let mut client = connect(&h).await;
+            let message = send_error(&mut client, &send_request(&format!("vault-cwd-{n}"), cwd, None)).await
+                .unwrap_or_else(|| panic!("{} kabul edilmemeliydi", cwd.display()));
+            assert!(message.contains("hafıza kasası"), "{message}");
+        }
+        // Proje yolu kasanın atasıysa (kayıt bu yoldan geçmeden DB'ye yazılmış olsa bile) Send reddedilir.
+        rusqlite::Connection::open(&paths.db).unwrap().execute(
+            "INSERT INTO projects(id, name, path, path_key) VALUES ('ata', 'Ata', ?1, ?2)",
+            rusqlite::params![tmp.path().to_string_lossy(), tmp.path().to_string_lossy().to_lowercase()],
+        ).unwrap();
+        let mut client = ipc::Client::connect(h.pipe_name(), h.approver_token()).await.unwrap();
+        let message = send_error(&mut client, &send_request("vault-proje", Path::new(""), Some("ata"))).await
+            .expect("kasa atası proje reddedilmeli");
+        assert!(message.contains("hafıza kasası"), "{message}");
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn send_rejects_unc_and_device_cwd_with_clear_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths_in(tmp.path());
+        let h = start_with(&paths, &unique_pipe(), &[STARTED, REPLY, DONE]).await;
+        for (n, cwd) in [r"\\localhost\C$\x", r"\\127.0.0.1\share", r"\\?\UNC\host\share", r"\\.\pipe\x"].into_iter().enumerate() {
+            let mut client = connect(&h).await;
+            let message = send_error(&mut client, &send_request(&format!("unc-{n}"), Path::new(cwd), None)).await
+                .unwrap_or_else(|| panic!("{cwd} kabul edilmemeliydi"));
+            assert!(message.contains("düz yerel sürücü yolu"), "{message}");
+        }
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn requester_cannot_inherit_project_through_existing_project_chat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths_in(tmp.path());
+        let h = start_with(&paths, &unique_pipe(), &[STARTED, REPLY, DONE]).await;
+        let project = abs_dir(tmp.path());
+        let db = Db::open(&paths.db).unwrap();
+        seed(&db, "p1", "Sentetik", &project, None);
+        db.insert_chat("bagli", None, "", chrono::Utc::now()).unwrap();
+        db.bind_chat_project("bagli", "p1").unwrap();
+        // Requester proje bağlı sohbete project_id vermeden yazamaz (örtük miras kapsamı belirler).
+        let mut client = connect(&h).await;
+        let message = send_error(&mut client, &send_request("bagli", &project, None)).await
+            .expect("requester reddedilmeli");
+        assert!(message.contains("projeye bağlı"), "{message}");
+        // Aynı istek onaylayıcıyla kabul edilir; projesiz sohbet requester için serbest kalır.
+        let mut approver = ipc::Client::connect(h.pipe_name(), h.approver_token()).await.unwrap();
+        assert_eq!(send_error(&mut approver, &send_request("bagli", &project, None)).await, None);
+        let mut client = connect(&h).await;
+        assert_eq!(send_error(&mut client, &send_request("serbest", &project, None)).await, None);
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shadow_report_works_without_memory_service_and_bad_vault_is_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths_in(tmp.path());
+        let mut cfg = config_with_agy(false);
+        // Durum dizini altındaki kasa reddedilir; hafıza servisi kurulmaz.
+        cfg.memory.vault_path = Some(paths.root.join("icerideki-kasa").to_string_lossy().into_owned());
+        let h = start_with_cfg(&paths, &unique_pipe(), &[STARTED, REPLY, DONE], cfg).await;
+        match approver_response(&h, Request::MemoryProblems).await {
+            Response::Error { .. } => {}
+            other => panic!("hafıza servisi kapalı olmalı: {other:?}"),
+        }
+        let report = approver_response(&h, Request::ApprovalsShadowReport { since_days: Some(7), from: None, to: None }).await;
+        assert!(matches!(report, Response::Ok { .. }), "{report:?}");
         h.shutdown().await;
     }
 
@@ -2385,7 +2606,7 @@ mod tests {
         // Çok büyük dosya.
         let big = tmp.path().join("big.md");
         std::fs::write(&big, vec![b'a'; MAX_CATALOG_BYTES as usize + 1]).unwrap();
-        let Response::Error { message } = response(&h, path_req(&big)).await else {
+        let Response::Error { message } = approver_response(&h, path_req(&big)).await else {
             panic!("büyük dosya reddedilmeliydi");
         };
         assert!(message.contains("büyük"), "{message}");
@@ -2393,13 +2614,13 @@ mod tests {
         let dir = tmp.path().join("dizin.md");
         std::fs::create_dir_all(&dir).unwrap();
         assert!(matches!(
-            response(&h, path_req(&dir)).await,
+            approver_response(&h, path_req(&dir)).await,
             Response::Error { .. }
         ));
         // Yanlış uzantı.
         let wrong = tmp.path().join("katalog.json");
         std::fs::write(&wrong, "x").unwrap();
-        let Response::Error { message } = response(&h, path_req(&wrong)).await else {
+        let Response::Error { message } = approver_response(&h, path_req(&wrong)).await else {
             panic!("uzantı reddedilmeliydi");
         };
         assert!(message.contains(".md"), "{message}");
@@ -2473,7 +2694,9 @@ mod tests {
 
         let enabled = select_summarizer(&paths, &config_with_agy(true)).unwrap();
         assert_eq!(enabled.kind(), "agy");
-        assert!(paths.run.join("summarizer").is_dir());
+        let work = paths.root.join("summarizer-work");
+        assert!(work.is_dir() && !work.starts_with(&paths.run), "özetleyici cwd'si run dışında olmalı");
+        assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0, "boş olmalı");
 
         // agy kapalı: Auto, Claude etkinse Claude-Haiku'ya düşer; Claude da kapalıysa özetleyici yok.
         let disabled = select_summarizer(&paths, &config_with_agy(false)).unwrap();

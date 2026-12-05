@@ -95,6 +95,43 @@ impl Db {
         rows.into_iter().map(meta_of).collect()
     }
 
+    /// Etkin notların mevcut revizyonundaki makbuz bağlantıları ve kanıt durumu:
+    /// `id -> [(hash, evidence_state == 'present')]` (bağlantısı olmayan not boş liste alır).
+    pub fn memory_current_receipt_states(
+        &self,
+        audience: Audience,
+    ) -> Result<std::collections::HashMap<String, Vec<(Sha256Hash, bool)>>> {
+        require_desktop(audience)?;
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT i.id, m.hash, m.evidence_state
+             FROM memory_items i
+             LEFT JOIN memory_item_receipts r ON r.item_id = i.id AND r.revision = i.revision
+             LEFT JOIN memory_receipts m ON m.hash = r.receipt_hash
+             WHERE i.index_state = 'indexed' AND i.trashed_at IS NULL",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out: std::collections::HashMap<String, Vec<(Sha256Hash, bool)>> = std::collections::HashMap::new();
+        for (id, hash, state) in rows {
+            let entry = out.entry(id).or_default();
+            if let (Some(hash), Some(state)) = (hash, state) {
+                entry.push((Sha256Hash::parse(&hash)?, state == "present"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Değişim günlüğünün güncel imleci (kayıt yoksa 0).
+    pub fn memory_changes_head(&self, audience: Audience) -> Result<i64> {
+        require_desktop(audience)?;
+        let conn = self.conn()?;
+        Ok(conn.query_row("SELECT COALESCE(MAX(cursor), 0) FROM memory_changes", [], |r| r.get(0))?)
+    }
+
     pub fn memory_operation_lookup(&self, audience: Audience, request_id: &str) -> Result<Option<MemoryOperationLookup>> {
         require_desktop(audience)?;
         let conn = self.conn()?;

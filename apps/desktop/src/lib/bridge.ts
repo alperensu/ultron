@@ -257,6 +257,18 @@ export interface MemoryProblem {
   code: MemoryProblemCode;
   message: string;
 }
+/** Kalıcı değişim günlüğü kaydı: yalnız kimlik/tür, not içeriği yok. */
+export interface MemoryChange {
+  cursor: number;
+  item_id: string | null;
+  suggestion_id: string | null;
+  revision: number | null;
+  kind: string;
+}
+export interface MemoryChangePage {
+  changes: MemoryChange[];
+  next_cursor: number;
+}
 export interface MemoryProblemList {
   /** `null`: servis henüz tarama bitirmedi. */
   scanned_at: string | null;
@@ -421,6 +433,8 @@ export interface Bridge {
   memoryResolveSuggestion(args: MemoryResolveArgs): Promise<MemorySuggestion>;
   memoryRefresh(requestId: string): Promise<MemoryRefreshReport>;
   memoryProblems(): Promise<MemoryProblemList>;
+  /** `cursor` yoksa yalnız güncel imleç döner (taban çizgisi). */
+  memoryChangesSince(cursor?: number): Promise<MemoryChangePage>;
   status(): Promise<{ version: string; pid: number; running_turns: number; default_engine: EngineId }>;
   /** `ultron://event` aboneliği; dönen işlev aboneliği bırakır. */
   onEvent(handler: (ev: StoredEvent) => void): Promise<() => void>;
@@ -530,6 +544,7 @@ export function createTauriBridge(): Bridge {
     memoryResolveSuggestion: (args) => call("memory_resolve_suggestion", { ...args }),
     memoryRefresh: (request_id) => call("memory_refresh", { request_id }),
     memoryProblems: () => call("memory_problems"),
+    memoryChangesSince: (cursor) => call("memory_changes_since", cursor === undefined ? {} : { cursor }),
     status: () => call("status"),
     onEvent: (handler) => listenTo<StoredEvent>(EVENT_NAME, handler),
     onDaemonState: (handler) => listenTo<DaemonState>(DAEMON_EVENT, handler),
@@ -846,6 +861,7 @@ export function createFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
     memoryResolveSuggestion: (args) => fakeMemory.resolve(args),
     memoryRefresh: (requestId) => fakeMemory.refresh(requestId),
     memoryProblems: () => fakeMemory.problems(),
+    memoryChangesSince: (cursor) => fakeMemory.changesSince(cursor),
     status: () =>
       run("status", [], () => ({ version: "test", pid: 0, running_turns: activeChats.size, default_engine: opts.defaultEngine ?? "claude" })),
     onEvent: async (h) => {

@@ -145,6 +145,14 @@ test("reconnect_refreshes_the_memory_list", async ({ page }) => {
   await expect(page.getByText("3 not gösteriliyor.")).toBeVisible();
 });
 
+test("background_suggestion_appears_without_manual_refresh", async ({ page }) => {
+  await install(page, { notes: notes(), suggestionsAfter: { delayMs: 1500, items: [makeSuggestion(7)] } });
+  await page.goto("/hafiza");
+  await expect(page.getByRole("button", { name: /Kahve tercihi/ })).toBeVisible();
+  await expect(page.getByRole("article", { name: "Örnek öneri 7" })).toHaveCount(0);
+  await expect(page.getByRole("article", { name: "Örnek öneri 7" })).toBeVisible({ timeout: 10000 });
+});
+
 test("search_and_stale_filters_respond_with_real_results", async ({ page }) => {
   await install(page, { notes: notes() });
   await page.goto("/hafiza");

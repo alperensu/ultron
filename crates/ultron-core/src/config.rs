@@ -234,14 +234,50 @@ impl MemoryConfig {
             }
             None => paths.default_vault.clone(),
         };
-        let state = paths.root.join("state");
-        let state_dirs = [&state, &paths.transcripts, &paths.fixtures_private, &paths.run];
-        let overlaps = paths.root.starts_with(&vault) || state_dirs.iter().any(|dir| vault.starts_with(dir));
-        if overlaps && self.vault_path.is_some() {
-            bail!("memory.vault_path Ultron durum dizininden ayrı olmalı");
+        if self.vault_path.is_some() {
+            // Ham ve kanonik biçimler; Windows'ta büyük/küçük harf ve bağlantılar fark yaratmaz.
+            let (vault_n, root_n) = (comparable(&vault), comparable(&paths.root));
+            // Kasa durum dizininin içinde (ya da eşi) ya da onu içeren bir yer olamaz.
+            if root_n.starts_with(&vault_n) || vault_n.starts_with(&root_n) {
+                bail!("memory.vault_path Ultron durum dizininden ayrı olmalı");
+            }
+            let state = paths.root.join("state");
+            let state_dirs = [&state, &paths.transcripts, &paths.fixtures_private, &paths.run];
+            if state_dirs.iter().any(|dir| vault_n.starts_with(comparable(dir))) {
+                bail!("memory.vault_path Ultron durum dizininden ayrı olmalı");
+            }
         }
         Ok(vault)
     }
+}
+
+/// Karşılaştırma için yol: var olan en uzun önek kanonikleştirilir (bağlantılar çözülür),
+/// kalan bileşenler eklenir; Windows'ta küçük harfe indirilir.
+fn comparable(path: &std::path::Path) -> std::path::PathBuf {
+    let mut tail = Vec::new();
+    let mut head = path.to_path_buf();
+    let base = loop {
+        if let Ok(real) = std::fs::canonicalize(&head) {
+            break real;
+        }
+        match (head.file_name().map(std::ffi::OsStr::to_os_string), head.parent().map(std::path::Path::to_path_buf)) {
+            (Some(name), Some(parent)) => {
+                tail.push(name);
+                head = parent;
+            }
+            _ => break path.to_path_buf(),
+        }
+    };
+    let mut out = base;
+    for part in tail.into_iter().rev() {
+        out.push(part);
+    }
+    if cfg!(windows) {
+        let text = out.to_string_lossy().to_lowercase();
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text).to_string();
+        return std::path::PathBuf::from(text);
+    }
+    out
 }
 
 /// Onay ayarları (`[approvals]`). Gölge mod yalnız gözlemdir; otomatik onay yoktur.

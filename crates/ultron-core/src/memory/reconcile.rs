@@ -353,6 +353,19 @@ fn under_prefix(key: &str, prefixes: &[String]) -> bool {
 impl Vault {
     /// Sınırlı tam envanter; `known` ile karşılaştırıp delta üretir. Salt okunur.
     pub fn scan(&self, known: &[KnownEntry], limits: &ScanLimits) -> VaultResult<ScanReport> {
+        self.scan_with_db_receipts(known, limits, &HashMap::new())
+    }
+
+    /// [`Vault::scan`] + DB'deki mevcut revizyonun makbuz durumu (`id` -> `(hash, kanıt_var)`).
+    /// Değişmemiş notun makbukları artık sağlamsa ama DB'de kanıt "yok" görünüyorsa ya da sağlam
+    /// bir makbuzun bağlantısı DB'den düşmüşse `ReceiptIssues` (boş `issues`) üretilir; çağıran
+    /// notu yeniden indeksleyip kanıt durumunu onarır. Haritada olmayan kimlikler denetlenmez.
+    pub fn scan_with_db_receipts(
+        &self,
+        known: &[KnownEntry],
+        limits: &ScanLimits,
+        db_receipts: &HashMap<String, Vec<(Sha256Hash, bool)>>,
+    ) -> VaultResult<ScanReport> {
         let started = Instant::now();
         let over_time = || limits.time_budget.is_some_and(|b| started.elapsed() > b);
         let mut report = ScanReport::default();
@@ -458,7 +471,13 @@ impl Vault {
                             && let Ok((front, _)) = parse_note(text)
                         {
                             let issues = self.verify_receipts_cached(&front, &mut receipt_cache);
-                            if !issues.is_empty() {
+                            let stale = issues.is_empty()
+                                && item.id.as_ref().and_then(|id| db_receipts.get(id.as_str())).is_some_and(|rows| {
+                                    front.receipts.iter().any(|h| {
+                                        !rows.iter().any(|(rh, ok)| rh == h && *ok)
+                                    })
+                                });
+                            if !issues.is_empty() || stale {
                                 bad_deltas.push(Delta::ReceiptIssues {
                                     locator: item.locator.clone(),
                                     id: item.id.clone(),

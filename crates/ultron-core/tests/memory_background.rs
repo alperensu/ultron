@@ -834,3 +834,38 @@ async fn direct_on_turn_completed_also_sanitizes_patch() {
     let goal = state.goal.unwrap();
     assert!(!goal.contains(&secret) && !goal.contains('\u{202E}'), "{goal}");
 }
+
+#[tokio::test]
+async fn delayed_job_after_many_newer_events_still_stores_suggestion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (db, path) = open_db(tmp.path());
+    candidate_events(&db);
+    for seq in 3..=2305 {
+        db.insert_event(&stored(seq, EngineEvent::UserText { text: format!("yeni {seq}") })).unwrap();
+    }
+    let digest = Digest {
+        candidates: vec![RawCandidate {
+            memory_type: Some("rule".into()),
+            title: Some("Test kuralı".into()),
+            summary: None,
+            body: Some("Testleri -j 4 ile çalıştır".into()),
+            tags: None,
+            source_seq: Some(vec![1]),
+        }],
+        engine: "fake-scripted",
+        ..Digest::default()
+    };
+    let svc = Arc::new(WorkStateService::new(
+        db.clone(),
+        Box::new(ScriptedSummarizer { digest: Mutex::new(Some(Ok(digest))) }),
+    ));
+    svc.complete_rules("chat-1", true, Some("pending")).unwrap();
+    let bg = MemoryBackground::new(db.clone(), fast_cfg());
+    assert_eq!(bg.enqueue("chat-1", "turn-1", 2), EnqueueOutcome::Queued);
+    let worker = bg.start(Arc::new(DigestProcessor::new(db.clone(), svc.clone())));
+    wait_status(&db, "turn-1", 2, MemoryJobStatus::Done).await;
+    worker.shutdown().await;
+    let conn = Connection::open(path).unwrap();
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM memory_suggestions WHERE status = 'pending'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1);
+}

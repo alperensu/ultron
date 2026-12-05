@@ -26,6 +26,28 @@ fn registry() -> &'static Mutex<Registry> {
     REGISTRY.get_or_init(|| Mutex::new(Registry::default()))
 }
 
+/// Süreç boyunca geçerli sırlar (daemon ve onaylayıcı belirteçleri); tur belirteçleriyle aynı
+/// canlı maskeleme kümesine girer. Sınırlı birikim: en eskisi düşer.
+fn static_secrets() -> &'static Mutex<Vec<String>> {
+    static SECRETS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    SECRETS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Daemon başlangıcında rastgele belirteçleri canlı maskeleme kümesine ekler.
+pub fn protect_static_secret(secret: &str) {
+    if secret.len() < 16 {
+        return;
+    }
+    if let Ok(mut all) = static_secrets().lock()
+        && !all.iter().any(|s| s == secret)
+    {
+        if all.len() >= 16 {
+            all.remove(0);
+        }
+        all.push(secret.to_owned());
+    }
+}
+
 /// Düştüğünde (tur bitince) belirteci geçersiz kılar.
 pub struct TurnGrant {
     token: String,
@@ -95,7 +117,8 @@ pub fn mask_live(text: &str) -> String {
         return text.to_owned();
     };
     let mut out = text.to_owned();
-    for token in reg.by_token.keys() {
+    let statics = static_secrets().lock().map(|all| all.clone()).unwrap_or_default();
+    for token in reg.by_token.keys().chain(statics.iter()) {
         if out.contains(token.as_str()) {
             out = out.replace(token.as_str(), "[MASKED]");
         }
@@ -121,10 +144,12 @@ pub fn mask_live_value(value: &mut serde_json::Value) {
 
 /// Etkin tüm tur belirteçleri.
 pub fn live_tokens() -> Vec<String> {
-    registry()
+    let mut all: Vec<String> = registry()
         .lock()
         .map(|reg| reg.by_token.keys().cloned().collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    all.extend(static_secrets().lock().map(|s| s.clone()).unwrap_or_default());
+    all
 }
 
 /// Bu uzunluktan kısa belirteç önekleri parça sınırında açıkta kalabilir (kabul edilen sızıntı).

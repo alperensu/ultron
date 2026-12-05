@@ -117,6 +117,9 @@ pub struct TurnReservation {
     engine: EngineId,
     turn_id: String,
     elevation: Option<Elevation>,
+    /// Kabul anında dondurulan proje `(kimlik, ad)`; `Some(None)` = projesiz. Tur boyunca DB'den
+    /// yeniden okunmaz (arada UpdateChat ile proje bağlanması hafıza kapsamını genişletemez).
+    frozen_project: Option<Option<(String, String)>>,
 }
 
 struct Elevation {
@@ -142,6 +145,8 @@ pub struct SessionManager {
     background: MemoryBackground,
     /// Native oturum başına enjekte edilmiş `(id, revision)` kaydı (resume'da tekrar yok).
     memory_ledger: Mutex<crate::memory::retrieval::InjectionLedger>,
+    /// Kasa kullanılamıyorsa (daemon hafıza servisi yok) DB'deki eski dizinden prompt'a not girmez.
+    memory_prompt_enabled: std::sync::atomic::AtomicBool,
     active: ActiveTurns,
     audit_reports: broadcast::Sender<audit::AuditReport>,
 }
@@ -159,6 +164,7 @@ impl SessionManager {
             workstate: Arc::new(WorkStateService::new(db.clone(), Box::new(NullSummarizer))),
             background: MemoryBackground::new(db.clone(), BackgroundConfig::default()),
             memory_ledger: Mutex::new(crate::memory::retrieval::InjectionLedger::new()),
+            memory_prompt_enabled: std::sync::atomic::AtomicBool::new(true),
             db,
             log,
             cfg,
@@ -180,6 +186,11 @@ impl SessionManager {
     pub fn with_memory_background_config(mut self, cfg: BackgroundConfig) -> SessionManager {
         self.background = MemoryBackground::new(self.db.clone(), cfg);
         self
+    }
+
+    /// Hafıza bağlamının prompt'a girmesini açar/kapatır (kasa açılamazsa daemon kapatır).
+    pub fn set_memory_prompt_enabled(&self, enabled: bool) {
+        self.memory_prompt_enabled.store(enabled, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Kalıcı özet/aday iş kuyruğu.
@@ -241,6 +252,9 @@ impl SessionManager {
         text: &str,
     ) -> Option<crate::memory::retrieval::EngineMemoryContext> {
         use crate::memory::retrieval::{default_audience, retrieve_for_session};
+        if !self.memory_prompt_enabled.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
         let project = match project_id {
             Some(id) => match self.db.get_project(id) {
                 Ok(Some(info)) => Some(info.name),
@@ -280,8 +294,11 @@ impl SessionManager {
     }
 
     /// Motor komut satırı sınırına uyan prompt denetimi (agy dışı motorlarda sınır yok).
-    fn prompt_fits(engine: EngineId) -> impl Fn(&str) -> bool {
-        move |prompt: &str| engine != EngineId::Agy || agy::instructions_fit(prompt)
+    /// agy'de talimat önekinin uzunluğu da hesaba katılır (kırpma kullanıcı metnini ve çiti keser).
+    fn prompt_fits(engine: EngineId, instructions: String) -> impl Fn(&str) -> bool {
+        move |prompt: &str| {
+            engine != EngineId::Agy || agy::prompt_fits_with_instructions(&instructions, prompt)
+        }
     }
 
     /// Codex/agy denetim sonuçları. Ortak PolicyViolation/bildirim adaptörü bu akışı tüketebilir.
@@ -322,7 +339,18 @@ impl SessionManager {
             engine,
             turn_id: Uuid::new_v4().to_string(),
             elevation: None,
+            frozen_project: None,
         })
+    }
+
+    /// Turun proje kapsamını dondurur (kabul kilidi altında okunan değer).
+    pub fn freeze_project(reservation: &mut TurnReservation, project: Option<(String, String)>) {
+        reservation.frozen_project = Some(project);
+    }
+
+    /// Dondurulmuş proje `(kimlik, ad)`; hiç dondurulmadıysa `None`.
+    pub fn frozen_project(reservation: &TurnReservation) -> Option<Option<(String, String)>> {
+        reservation.frozen_project.clone()
     }
 
     /// Motor başlamadan önce, yalnız bu rezervasyona ait Full onayını kuyruğa alır.
@@ -339,6 +367,8 @@ impl SessionManager {
         if reservation.elevation.is_some() {
             bail!("bu tur için yükseltme zaten istendi");
         }
+        // Biçim ve kasa denetimi dosya sistemi çağrısından önce (UNC/ata/kasa).
+        reject_vault_cwd(cwd)?;
         let cwd = std::fs::canonicalize(cwd)?;
         let action = crate::policy::Action::ToolCall {
             tool: "ultron.turn.elevate".into(),
@@ -430,8 +460,10 @@ impl SessionManager {
     }
 
     fn validate_resume_cwd(&self, wait: &crate::db::quota_wait::QuotaWait) -> Result<()> {
+        reject_vault_cwd(&wait.cwd)?;
         let cwd = std::fs::canonicalize(&wait.cwd)
             .map_err(|_| anyhow!("kota devamı çalışma dizini artık yok"))?;
+        reject_vault_cwd(&cwd)?;
         if !cwd.is_dir() {
             bail!("kota devamı çalışma dizini bir dizin değil");
         }
@@ -464,6 +496,7 @@ impl SessionManager {
         {
             bail!("tur rezervasyonu başka sohbet, motor veya yönetici için kullanılamaz");
         }
+        reject_vault_cwd(cwd)?;
         if policy == ToolPolicy::Full {
             let elevation = reservation.elevation.as_ref()
                 .ok_or_else(|| anyhow!("Full politikası bu tur için kullanıcı onayı gerektirir"))?;
@@ -494,12 +527,14 @@ impl SessionManager {
             outcome: TurnOutcome::Cancelled, session_id: None, start_seq, end_seq: start_seq,
             quota_event: None, quota_generation: None,
         };
+        let frozen_project = reservation.frozen_project.clone();
         let TurnReservation {
             guard: _guard,
             cancel,
             engine: _,
             turn_id: _,
             elevation: _,
+            frozen_project: _,
         } = reservation;
         let workspace_lock = workspace_turn_lock(cwd)?;
         let _workspace_guard = tokio::select! {
@@ -507,6 +542,8 @@ impl SessionManager {
             () = cancel.cancelled() => return Ok(cancelled()),
             guard = workspace_lock.lock_owned() => guard,
         };
+        // Kilit beklenirken kasa/bağlantı durumu değişmiş olabilir: yeniden denetle.
+        reject_vault_cwd(cwd)?;
         let mut continuation = None;
         match &source {
             UserSource::New => {},
@@ -534,7 +571,10 @@ impl SessionManager {
             .ok_or_else(|| anyhow!("motor kayıtlı değil: {engine:?}"))?;
         self.db.insert_chat(chat_id, None, "", Utc::now())?;
 
-        let project_id = self.db.get_chat(chat_id)?.and_then(|chat| chat.project_id);
+        let project_id = match &frozen_project {
+            Some(frozen) => frozen.as_ref().map(|(id, _)| id.clone()),
+            None => self.db.get_chat(chat_id)?.and_then(|chat| chat.project_id),
+        };
         let project_bound = project_id.is_some();
         let project_note = match &project_id {
             Some(id) => self.db.get_project_note(id)?.map(|n| n.markdown),
@@ -647,7 +687,7 @@ impl SessionManager {
         let text = continuation.as_deref().unwrap_or(text);
         // Hafıza yalnız prompt'a eklenir; kullanıcının olayı (UserText) yeniden yazılmaz.
         let memory = self.memory_context(&session.id, project_id.as_deref(), text);
-        let fits = Self::prompt_fits(engine);
+        let fits = Self::prompt_fits(engine, instructions.clone());
         let (prompt, memory_in_prompt) = if resumed {
             let base = match &external {
                 Some(ext) => format!("[SON OTURUMDAN BERİ DEĞİŞENLER]
@@ -659,16 +699,20 @@ impl SessionManager {
             let composed = prompts::append_memory(base, memory.as_ref(), &fits);
             (composed.text, composed.memory_included)
         } else if had_events {
-            let pack = crate::handoff::build_handoff_with_memory(
-                &self.db,
-                chat_id,
-                match source { UserSource::Accepted { event, .. } => Some(event.seq), _ => None },
-                self.cfg.context_budget_chars,
-                HANDOFF_RECENT_MESSAGES,
-                external.as_deref(),
-                Some(cwd),
-                memory.as_ref(),
+            let before = match source { UserSource::Accepted { event, .. } => Some(event.seq), _ => None };
+            let mut pack = crate::handoff::build_handoff_with_memory(
+                &self.db, chat_id, before, self.cfg.context_budget_chars, HANDOFF_RECENT_MESSAGES,
+                external.as_deref(), Some(cwd), memory.as_ref(),
             )?;
+            // agy: hafızalı paket talimat önekiyle birlikte sığmıyorsa hafıza bütünüyle düşer.
+            if pack.memory_included && !fits(&format!("{}
+
+{text}", pack.text)) {
+                pack = crate::handoff::build_handoff_with_memory(
+                    &self.db, chat_id, before, self.cfg.context_budget_chars, HANDOFF_RECENT_MESSAGES,
+                    external.as_deref(), Some(cwd), None,
+                )?;
+            }
             (format!("{}
 
 {text}", pack.text), pack.memory_included)
@@ -725,16 +769,19 @@ impl SessionManager {
             // Bu turun kullanıcı mesajı zaten günlükte; pakete girmesin diye kendisinden önceki olaylar alınır.
             // Yeni oturum yeni defter anahtarıdır: hafıza yeniden hesaplanır ve pakete girer.
             let retry_memory = self.memory_context(&session.id, project_id.as_deref(), text);
-            let pack = crate::handoff::build_handoff_with_memory(
-                &self.db,
-                chat_id,
-                if matches!(source, UserSource::Quota(_)) { None } else { Some(user_seq) },
-                self.cfg.context_budget_chars,
-                HANDOFF_RECENT_MESSAGES,
-                external.as_deref(),
-                Some(cwd),
-                retry_memory.as_ref(),
+            let retry_before = if matches!(source, UserSource::Quota(_)) { None } else { Some(user_seq) };
+            let mut pack = crate::handoff::build_handoff_with_memory(
+                &self.db, chat_id, retry_before, self.cfg.context_budget_chars, HANDOFF_RECENT_MESSAGES,
+                external.as_deref(), Some(cwd), retry_memory.as_ref(),
             )?;
+            if pack.memory_included && !fits(&format!("{}
+
+{text}", pack.text)) {
+                pack = crate::handoff::build_handoff_with_memory(
+                    &self.db, chat_id, retry_before, self.cfg.context_budget_chars, HANDOFF_RECENT_MESSAGES,
+                    external.as_deref(), Some(cwd), None,
+                )?;
+            }
             if pack.memory_included && let Some(ctx) = &retry_memory {
                 self.record_memory(&session.id, ctx);
             }
@@ -1223,6 +1270,14 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| anyhow!("arka plan görevi başarısız: {e}"))
+}
+
+/// Çalışma dizini hafıza kasasının kendisi, içi ya da atası olamaz: motor yazma alanına kasa girer.
+fn reject_vault_cwd(cwd: &Path) -> Result<()> {
+    if crate::policy::workspace_path_forbidden(cwd) {
+        bail!("çalışma dizini geçersiz: düz yerel sürücü yolu olmalı; hafıza kasasının kendisi, içi ya da üst dizini seçilemez");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

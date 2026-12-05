@@ -94,6 +94,7 @@ impl Bridge {
             Request::ImportProjects { .. }
                 | Request::RemoveImportedChats { .. }
                 | Request::ImportClaudeHistory { .. }
+                | Request::ImportCatalog { .. }
         );
         if admin
             || matches!(
@@ -109,6 +110,7 @@ impl Bridge {
                     | Request::MemoryUpdate(_) | Request::MemoryDelete { .. }
                     | Request::MemorySuggestions { .. } | Request::MemoryResolveSuggestion { .. }
                     | Request::MemoryRefresh { .. } | Request::MemoryProblems
+                    | Request::MemoryChangesSince { .. }
                     | Request::ApprovalsShadowReport { .. }
             )
         {
@@ -163,8 +165,9 @@ impl Bridge {
     /// Akış başlatan isteklerin (Send) ilk yanıtı için yeni bağlantı; ardından bağlantı bırakılır
     /// (servis turu arka planda sürdürür).
     pub async fn request_detached(&self, req: Request) -> Result<Value, BridgeError> {
-        // Proje bağlayan Send hafıza kapsamını belirler: onaylayıcı rolüyle gider.
-        let mut client = if matches!(req, Request::Send { project_id: Some(_), .. }) {
+        // Proje bağlayan ya da mevcut sohbete (olası proje mirası) yazan Send hafıza kapsamını
+        // belirler: onaylayıcı rolüyle gider.
+        let mut client = if matches!(req, Request::Send { project_id: Some(_), .. } | Request::Send { chat_id: Some(_), .. }) {
             let _ready = self.connect().await?;
             let secret = std::fs::read_to_string(ipc::approver_token_path(&self.paths))
                 .map_err(|_| protocol("onaylayıcı sırrı okunamadı"))?;

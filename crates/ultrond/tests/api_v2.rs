@@ -319,6 +319,7 @@ fn variant_name(r: &Request) -> &'static str {
         Request::MemoryResolveSuggestion { .. } => "memory_resolve_suggestion",
         Request::MemoryRefresh { .. } => "memory_refresh",
         Request::MemoryProblems => "memory_problems",
+        Request::MemoryChangesSince { .. } => "memory_changes_since",
         Request::ApprovalsShadowReport { .. } => "approvals_shadow_report",
         Request::MemoryToolSearch { .. } => "memory_tool_search",
         Request::MemoryToolGet { .. } => "memory_tool_get",
@@ -430,13 +431,14 @@ async fn every_request_variant_is_implemented_or_explicitly_not_yet_wired() {
         },
         Request::MemoryRefresh { request_id: "sentetik-istek".into() },
         Request::MemoryProblems,
+        Request::MemoryChangesSince { cursor: None, limit: None },
         Request::ApprovalsShadowReport { since_days: None, from: None, to: None },
     ];
     for req in admin {
         seen.insert(variant_name(&req));
         assert_eq!(error_of(&h, req).await, "yetkisiz: onaylayıcı rolü gerekli");
     }
-    assert_eq!(seen.len(), 44,"her varyant denenmeli: {seen:?}");
+    assert_eq!(seen.len(), 45,"her varyant denenmeli: {seen:?}");
     h.shutdown().await;
 }
 

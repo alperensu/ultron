@@ -331,6 +331,29 @@ fn audience_sql(audience: Audience, project_param: &str) -> String {
 }
 
 impl Db {
+    /// `seq <= end_seq` olan son `limit` olay (eskiden yeniye). Sınır SQL'de uygulanır; böylece
+    /// sonradan eklenen olaylar geçmiş bir turun penceresini kaydıramaz.
+    pub fn events_tail_upto(
+        &self,
+        chat_id: &str,
+        end_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<super::StoredEvent>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, chat_id, session_id, seq, ts, kind, payload_json
+             FROM events WHERE chat_id = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT ?3",
+        )?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![chat_id, end_seq, limit], super::raw_event_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(super::raw_to_event(row?)?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
     /// Tek bir kabul edilmiş revizyonu indeksler. Tek transaction: `memory_items`,
     /// `memory_receipts`, `memory_item_receipts`, `memory_fts` ve `memory_changes`.
     pub fn memory_upsert_item(&self, item: &MemoryItemRecord) -> Result<UpsertOutcome> {
@@ -1275,8 +1298,14 @@ fn upsert_item_tx(tx: &Transaction<'_>, item: &MemoryItemRecord, rebuild: bool) 
                 && trashed == new_trashed;
             if same {
                 // Aynı içerik: yalnız makbuz kanıt durumu yükseltilebilir.
+                // Mevcut revizyonun makbuz bağlantıları da tamamlanır (düşmüş bağlantı geri gelir).
                 for receipt in &item.receipts {
                     insert_receipt_tx(tx, receipt)?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO memory_item_receipts (item_id, revision, receipt_hash)
+                         VALUES (?1, ?2, ?3)",
+                        params![id, item.revision.get() as i64, receipt.hash.prefixed()],
+                    )?;
                 }
                 return Ok(UpsertOutcome::Unchanged);
             }

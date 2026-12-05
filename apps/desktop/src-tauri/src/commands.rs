@@ -612,7 +612,7 @@ pub async fn status_impl(bridge: &Bridge) -> Out<StatusResult> {
 
 use ultron_core::memory::{
     MemoryCaptureRequest, MemoryId, MemoryItemDetail, MemoryItemView, MemoryPage, MemoryPatch,
-    MemoryProblemList, MemoryRefreshReport, MemorySearchHit, MemorySuggestion, MemoryType, MemoryUpdateRequest, Revision,
+    MemoryChangePage, MemoryProblemList, MemoryRefreshReport, MemorySearchHit, MemorySuggestion, MemoryType, MemoryUpdateRequest, Revision,
     Sha256Hash, SuggestionStatus,
 };
 
@@ -717,6 +717,15 @@ pub struct MemoryRefreshArgs {
     pub request_id: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryChangesArgs {
+    #[serde(default)]
+    pub cursor: Option<i64>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MemoryDeleted {
     pub id: MemoryId,
@@ -778,6 +787,10 @@ pub async fn memory_problems_impl(bridge: &Bridge) -> Out<MemoryProblemList> {
     memory_request(bridge, Request::MemoryProblems).await
 }
 
+pub async fn memory_changes_since_impl(bridge: &Bridge, args: MemoryChangesArgs) -> Out<MemoryChangePage> {
+    memory_request(bridge, Request::MemoryChangesSince { cursor: args.cursor, limit: args.limit }).await
+}
+
 pub async fn memory_refresh_impl(bridge: &Bridge, args: MemoryRefreshArgs) -> Out<MemoryRefreshReport> {
     memory_request(bridge, Request::MemoryRefresh { request_id: args.request_id }).await
 }
@@ -825,6 +838,11 @@ pub async fn memory_resolve_suggestion(b: Shared<'_>, args: MemoryResolveArgs) -
 #[tauri::command]
 pub async fn memory_problems(b: Shared<'_>) -> Out<MemoryProblemList> {
     memory_problems_impl(&b).await
+}
+
+#[tauri::command]
+pub async fn memory_changes_since(b: Shared<'_>, args: MemoryChangesArgs) -> Out<MemoryChangePage> {
+    memory_changes_since_impl(&b, args).await
 }
 
 #[tauri::command]

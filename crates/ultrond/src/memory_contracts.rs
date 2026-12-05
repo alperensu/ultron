@@ -7,7 +7,7 @@ use std::pin::Pin;
 
 use ultron_core::memory::{
     AuthzDenied, ChatRef, ContractError, MemoryCaptureRequest, MemoryContext, MemoryId, MemoryItemDetail, MemoryItemView,
-    MemoryPage, MemoryProblemList, MemoryRefreshReport, MemorySearchHit, MemorySuggestion, MemoryType, MemoryUpdateRequest,
+    MemoryChangePage, MemoryPage, MemoryProblemList, MemoryRefreshReport, MemorySearchHit, MemorySuggestion, MemoryType, MemoryUpdateRequest,
     Revision, Sha256Hash, ShadowReport, SuggestionStatus, check_text, validate_request_id, MAX_CAPTURE_TEXT_BYTES,
 };
 
@@ -93,6 +93,12 @@ pub trait MemoryApplication: Send + Sync {
     fn refresh(&self, request_id: String) -> BoxFuture<'_, Result<MemoryRefreshReport, MemoryError>>;
     /// Son taramanın çakışma/karantina listesi (indeksli olmayan dosyalar); yalnız masaüstü.
     fn problems(&self) -> BoxFuture<'_, Result<MemoryProblemList, MemoryError>>;
+    /// Kalıcı değişim günlüğü (masaüstü yoklaması); `cursor` yoksa yalnız güncel imleç döner.
+    fn changes_since(
+        &self,
+        cursor: Option<i64>,
+        limit: Option<u32>,
+    ) -> BoxFuture<'_, Result<MemoryChangePage, MemoryError>>;
     fn shadow_report(
         &self,
         since_days: Option<u32>,

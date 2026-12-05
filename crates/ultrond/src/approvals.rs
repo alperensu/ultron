@@ -376,7 +376,9 @@ impl Approvals {
                 .map(|id| self.db.get_project(id))
                 .transpose()?
                 .flatten()
-                .map(|p| p.path.into())
+                .map(|p| std::path::PathBuf::from(p.path))
+                // Sürücüsüz/göreli/UNC proje yolu daemon cwd'sine göre çözülmesin.
+                .filter(|p| policy::is_plain_local_path(p))
         } else {
             None
         };

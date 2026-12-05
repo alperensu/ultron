@@ -221,3 +221,14 @@ fn invisible_format_chars_cannot_split_secrets_or_spoof_titles() {
     assert!(!json.contains(&"c".repeat(36)), "{json}");
     assert!(!json.contains("202e") && !json.contains('\u{202E}'), "{json}");
 }
+
+#[test]
+fn old_turn_receipt_is_stable_after_many_newer_events() {
+    let e = env();
+    let before = turn_receipt_from_db(&e.db, "chat-1", 5).unwrap().hash().unwrap();
+    for seq in 6..=2305 {
+        e.db.insert_event(&stored(seq, EngineEvent::UserText { text: format!("yeni {seq}") })).unwrap();
+    }
+    let after = turn_receipt_from_db(&e.db, "chat-1", 5).unwrap().hash().unwrap();
+    assert_eq!(before, after);
+}

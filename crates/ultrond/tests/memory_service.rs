@@ -1077,3 +1077,61 @@ async fn incomplete_scan_is_reported_and_problem_cap_truncates() {
     assert!(list.truncated);
     assert_eq!(list.items.len(), ultron_core::memory::MAX_PROBLEMS);
 }
+
+#[tokio::test]
+async fn refresh_heals_evidence_after_receipt_source_is_restored_without_note_edit() {
+    use ultron_core::memory::vault::{NewNote, ReceiptSource, ReceiptSpec};
+    use ultron_core::memory::{ClaimStatus, Sensitivity};
+    let e = env();
+    let vault = Vault::open(&e.root, &e.paths).unwrap();
+    let new = NewNote {
+        id: Some(MemoryId::new()),
+        memory_type: MemoryType::User,
+        inbox: true,
+        title: "Kaynaklı not".into(),
+        summary: String::new(),
+        body: "kaynak görüntülü sentetik not".into(),
+        project: None,
+        tags: vec![],
+        aliases: vec![],
+        facts: Default::default(),
+        sensitivity: Sensitivity::Personal,
+        visibility: None,
+        review_at: None,
+    };
+    let spec = ReceiptSpec {
+        source: ReceiptSource::Snapshot { id: "kaynak-1".into(), text: "sentetik kaynak metni".into() },
+        excerpt: "alinti".into(),
+        claim_status: ClaimStatus::Claimed,
+        harness_verified: false,
+    };
+    let out = vault.create_note(new, spec, Utc::now()).unwrap();
+    e.svc.refresh("heal-1".into()).await.unwrap();
+    let evidence = |d: &MemoryItemDetail| vec![d.receipts.iter().all(|r| r.evidence_available)];
+    assert_eq!(evidence(&e.svc.get(out.id.clone()).await.unwrap()), vec![true]);
+
+    let snap = e.root.join("receipts").join("sources").join("kaynak-1.md");
+    let bytes = std::fs::read(&snap).unwrap();
+    std::fs::remove_file(&snap).unwrap();
+    e.svc.refresh("heal-2".into()).await.unwrap();
+    assert_eq!(evidence(&e.svc.get(out.id.clone()).await.unwrap()), vec![false], "kaynak yokken kanıt yok görünmeli");
+
+    std::fs::write(&snap, &bytes).unwrap();
+    e.svc.refresh("heal-3".into()).await.unwrap();
+    assert_eq!(evidence(&e.svc.get(out.id).await.unwrap()), vec![true], "kaynak dönünce kanıt onarılmalı");
+}
+
+#[tokio::test]
+async fn changes_since_baseline_then_delta_without_content() {
+    let e = env();
+    let base = e.svc.changes_since(None, None).await.unwrap();
+    assert!(base.changes.is_empty());
+    let _ = seed_suggestion(&e, "degisim-oneri").await;
+    let page = e.svc.changes_since(Some(base.next_cursor), None).await.unwrap();
+    assert!(page.changes.iter().any(|c| c.suggestion_id.is_some()));
+    assert!(page.next_cursor > base.next_cursor);
+    let again = e.svc.changes_since(Some(page.next_cursor), None).await.unwrap();
+    assert!(again.changes.is_empty());
+    assert_eq!(again.next_cursor, page.next_cursor);
+    assert_eq!(e.svc.changes_since(Some(-1), None).await.unwrap_err(), MemoryError::InvalidRequest);
+}

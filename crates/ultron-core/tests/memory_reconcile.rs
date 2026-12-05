@@ -501,3 +501,24 @@ fn restore_failure_after_restore_puts_file_back_into_trash() {
 fn default_scan_limits_have_a_time_budget() {
     assert_eq!(ScanLimits::default().time_budget, Some(std::time::Duration::from_secs(30)));
 }
+
+#[test]
+fn healed_receipt_chain_is_reported_when_db_still_shows_no_evidence() {
+    use std::collections::HashMap;
+    let e = env();
+    let out = mk_note(&e, ID_B);
+    let known = vec![KnownEntry { locator: out.locator.clone(), content_hash: out.content_hash.clone(), id: Some(out.id.clone()) }];
+    let limits = ScanLimits::default();
+    let key = out.id.as_str().to_string();
+    // DB kanıtı "yok" görüyor ama makbuz zinciri şimdi sağlam: onarım delta'sı (boş issues).
+    let stale: HashMap<String, Vec<(_, bool)>> = HashMap::from([(key.clone(), vec![(out.receipt_hash.clone(), false)])]);
+    let r = e.vault.scan_with_db_receipts(&known, &limits, &stale).unwrap();
+    assert!(matches!(find(&r.deltas, &out.locator), Delta::ReceiptIssues { issues, .. } if issues.is_empty()), "{:?}", r.deltas);
+    // Bağlantı DB'den düşmüş: aynı onarım.
+    let dropped: HashMap<String, Vec<(_, bool)>> = HashMap::from([(key.clone(), vec![])]);
+    let r = e.vault.scan_with_db_receipts(&known, &limits, &dropped).unwrap();
+    assert!(matches!(find(&r.deltas, &out.locator), Delta::ReceiptIssues { .. }));
+    // DB zaten sağlıklı: delta yok.
+    let ok: HashMap<String, Vec<(_, bool)>> = HashMap::from([(key, vec![(out.receipt_hash.clone(), true)])]);
+    assert!(e.vault.scan_with_db_receipts(&known, &limits, &ok).unwrap().deltas.is_empty());
+}

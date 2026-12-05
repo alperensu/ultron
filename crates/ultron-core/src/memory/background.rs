@@ -297,11 +297,8 @@ impl DigestProcessor {
         let store = |_: anyhow::Error| MemoryJobError::StoreUnavailable;
         let events: Vec<_> = self
             .db
-            .events_tail(&claim.chat_id, RECENT_EVENTS_WINDOW)
-            .map_err(store)?
-            .into_iter()
-            .filter(|e| e.seq <= claim.end_seq)
-            .collect();
+            .events_tail_upto(&claim.chat_id, claim.end_seq, RECENT_EVENTS_WINDOW)
+            .map_err(store)?;
         if events.is_empty() {
             return Ok(());
         }

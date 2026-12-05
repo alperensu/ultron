@@ -50,7 +50,7 @@ use ultron_core::memory::vault::{
 use ultron_core::memory::{
     Audience, ChatRef, ClaimStatus, ContractError, DEFAULT_PAGE_LIMIT, DecisionSource, FrontMatter,
     IndexState, MAX_PAGE_LIMIT, MAX_SUGGESTION_PAGE_LIMIT, MemoryBudget, MemoryCaller,
-    MemoryCaptureRequest, MemoryContext, MemoryContextItem, MemoryId, MemoryItemDetail,
+    MemoryChangePage, MemoryCaptureRequest, MemoryContext, MemoryContextItem, MemoryId, MemoryItemDetail,
     MemoryItemView, MemoryOp, MemoryOperation, MemoryOperationKind, MemoryOperationState,
     MemoryPage, MemoryPatch, MemoryProblem, MemoryProblemCode, MemoryProblemKind, MemoryProblemList, MemoryRefreshReport, MemoryIndexStatus, MemorySearchHit,
     MemorySuggestion, MemoryType, MemoryUpdateRequest, OperationSource, Receipt, Revision,
@@ -1396,7 +1396,12 @@ impl Inner {
         // Yarım kalmış kendi işlemlerimiz önce bitirilir; yoksa "dış düzenleme" diye yeniden sürümlenir.
         let skip = self.recover_before_scan()?;
         let known = self.known_inventory()?;
-        let report = self.vault.scan(&known, &ScanLimits::default()).map_err(|e| map_vault(&e))?;
+        let receipt_states =
+            self.db.memory_current_receipt_states(Audience::Desktop).map_err(|e| map_anyhow(&e))?;
+        let report = self
+            .vault
+            .scan_with_db_receipts(&known, &ScanLimits::default(), &receipt_states)
+            .map_err(|e| map_vault(&e))?;
         let mut counts = Counts::default();
         let now = Utc::now();
         for delta in report.deltas {
@@ -1935,6 +1940,32 @@ impl MemoryApplication for MemoryService {
         Box::pin(async move {
             authorize(MemoryCaller::Desktop, MemoryOp::List)?;
             self.inner.problems.lock().map(|list| list.clone()).map_err(|_| MemoryError::Unavailable)
+        })
+    }
+
+    fn changes_since(
+        &self,
+        cursor: Option<i64>,
+        limit: Option<u32>,
+    ) -> BoxFuture<'_, Result<MemoryChangePage, MemoryError>> {
+        Box::pin(async move {
+            authorize(MemoryCaller::Desktop, MemoryOp::List)?;
+            self.blocking(move |s| {
+                let Some(cursor) = cursor else {
+                    let head = s.db.memory_changes_head(Audience::Desktop).map_err(|e| map_anyhow(&e))?;
+                    return Ok(MemoryChangePage { changes: Vec::new(), next_cursor: head });
+                };
+                if cursor < 0 {
+                    return Err(MemoryError::InvalidRequest);
+                }
+                let changes = s
+                    .db
+                    .memory_changes_since(Audience::Desktop, cursor, limit)
+                    .map_err(|e| map_anyhow(&e))?;
+                let next_cursor = changes.last().map_or(cursor, |c| c.cursor);
+                Ok(MemoryChangePage { changes, next_cursor })
+            })
+            .await
         })
     }
 

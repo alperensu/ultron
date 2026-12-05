@@ -7,7 +7,8 @@ use serde_json::Value;
 use ultron_core::config::{EngineConfig, EngineId};
 use ultron_core::engine::{AgyEngine, ClaudeEngine, CodexEngine, Engine, ToolPolicy, TurnRequest};
 use ultron_core::memory::tools::{
-    SERVER_NAME, SUBCOMMAND, TURN_TOKEN_ENV, claude_tool_names, codex_overrides, memory_binary_beside,
+    HOME_ENV, PIPE_NAME_ENV, SERVER_NAME, SUBCOMMAND, TURN_TOKEN_ENV, claude_tool_names, codex_overrides,
+    memory_binary_beside,
 };
 
 /// Geçerli (var olan, düzenli, .exe) sentetik harness ikilisi; doğrulama gerçek dosyaya bakar.
@@ -167,7 +168,9 @@ mod codex_prepare {
         for leaked in ["gizli-komut", "deger", "ornek.invalid/mcp\"", "SIR"] {
             assert!(!all.contains(leaked), "{leaked} argv'ye sızdı");
         }
-        assert!(all.contains(&format!("env_vars=[\"{TURN_TOKEN_ENV}\"]")));
+        assert!(all.contains(&format!(
+            "env_vars=[\"{TURN_TOKEN_ENV}\", \"{HOME_ENV}\", \"{PIPE_NAME_ENV}\"]"
+        )));
         assert!(!all.contains("danger-full-access") && !all.contains("bypass"));
         // Sunucu yalnız ad-değeri geçersiz kılmalarla eklenir; hiçbir ikinci sunucu adı yok.
         let names: std::collections::BTreeSet<&str> = args

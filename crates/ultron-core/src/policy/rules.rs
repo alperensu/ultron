@@ -685,7 +685,7 @@ fn mentions_vault(text: &str) -> bool {
             let after_ok = flat[at + root.len()..]
                 .chars()
                 .next()
-                .is_none_or(|c| c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '|' | '&' | ')' | ',' | '>' | '<'));
+                .is_none_or(|c| c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | ';' | '|' | '&' | ')' | ',' | '>' | '<' | ':'));
             before_ok && after_ok
         })
     })
@@ -738,14 +738,91 @@ fn path_hits_vault(path: &str, cwd: &str, ancestor_too: bool) -> bool {
     }
 }
 
+/// Dosya sistemi yolunun kasayla ilişkisi: kabuk ayrıştırıcısı DEĞİL, düz `normalized` karşılaştırması
+/// (sürücü kökü + bileşen normalleştirmesi, Windows'ta büyük/küçük harf ve sondaki nokta/boşluk
+/// duyarsız). `' ~ [ ] $ % { } ^ `` gibi yasal yol karakterleri ilişkiyi gizleyemez.
+fn fs_relation(path: &str) -> VaultRel {
+    let roots = vault_roots();
+    if roots.is_empty() {
+        return VaultRel::None;
+    }
+    let resolved = normalized(path);
+    let mut rel = VaultRel::None;
+    for root in &roots {
+        if under(&resolved, root) {
+            return VaultRel::Inside;
+        }
+        if under(root, &resolved) {
+            rel = VaultRel::Ancestor;
+        }
+    }
+    rel
+}
+
 /// Dışa açık: yol (kanonik ya da sözcüksel) kasanın içinde/eşi mi, ya da kasanın atası mı.
 pub fn path_is_vault_or_related(path: &Path) -> bool {
-    path_hits_vault(&path.to_string_lossy(), "", true)
+    let text = path.to_string_lossy();
+    mentions_vault(&text) || fs_relation(&text) != VaultRel::None
 }
 
 /// Dışa açık: yol kasanın içinde ya da kendisi mi (ata hariç).
 pub fn path_is_inside_vault(path: &Path) -> bool {
-    path_hits_vault(&path.to_string_lossy(), "", false)
+    let text = path.to_string_lossy();
+    mentions_vault(&text) || fs_relation(&text) == VaultRel::Inside
+}
+
+/// Yalnız düz yerel sürücü yolu (`C:\...` ya da `\?\C:\...`): UNC, aygıt (`\.\`), `\?\UNC\`,
+/// sürücüsüz/göreli yol ve `..` bileşeni kabul edilmez. Dosya sistemine dokunmaz.
+pub fn is_plain_local_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    match parts.next() {
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) => {}
+        _ => return false,
+    }
+    if !matches!(parts.next(), Some(Component::RootDir)) {
+        return false;
+    }
+    // `:` (NTFS akımı) ve sonda nokta/boşluk (Win32 normalleştirmesi) taşıyan bileşen kabul edilmez.
+    parts.all(|c| match c {
+        Component::Normal(name) => {
+            let name = name.to_string_lossy();
+            !name.contains(':') && !name.ends_with(['.', ' '])
+        }
+        Component::CurDir => true,
+        _ => false,
+    })
+}
+
+/// Var olan en yakın atası kanonikleştirilir, kalan bileşenler eklenir. Hiçbir ata çözülemezse `None`.
+fn canonical_with_tail(path: &Path) -> Option<std::path::PathBuf> {
+    let mut tail = Vec::new();
+    let mut head = path.to_path_buf();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&head) {
+            let mut out = real;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        let name = head.file_name()?.to_os_string();
+        tail.push(name);
+        head = head.parent()?.to_path_buf();
+    }
+}
+
+/// Motorun çalışma alanı (cwd/proje yolu) olamayacak yol mu: düz yerel sürücü yolu değil, kasanın
+/// kendisi/içi/atası, ya da kanonik biçimi öyle. Fail-closed: kanonikleştirilemezse yasak.
+/// Dosya sistemi çağrısından ÖNCE yol biçimi denetlenir (UNC'ye ağ erişimi tetiklenmez).
+pub fn workspace_path_forbidden(path: &Path) -> bool {
+    if !is_plain_local_path(path) || path_is_vault_or_related(path) {
+        return true;
+    }
+    match canonical_with_tail(path) {
+        Some(canonical) => !is_plain_local_path(&canonical) || path_is_vault_or_related(&canonical),
+        None => true,
+    }
 }
 
 /// Tek argümandan yol adayları: kendisi, bitişik bayrak değeri (-Path:x, --opt=x, /opt:x),
@@ -1220,7 +1297,7 @@ fn normalized(path: &str) -> String {
     };
     let absolute = path.starts_with('/');
     let mut components = Vec::new();
-    for part in path.split('/') {
+    for (index, part) in path.split('/').enumerate() {
         match part {
             "" | "." => {}
             ".." => {
@@ -1233,7 +1310,19 @@ fn normalized(path: &str) -> String {
                     components.push("..");
                 }
             }
-            part => components.push(part.trim_end_matches(['.', ' '])),
+            part => {
+                // NTFS akım soneki (`vault:evil`, `vault::$DATA`) aynı dosya/dizindir; sürücü
+                // (`c:`) ilk bileşen olarak korunur. Yalnız nokta/boşluktan oluşan bileşen boştur.
+                let base = if index == 0 && part.len() == 2 && part.ends_with(':') {
+                    part
+                } else {
+                    part.split(':').next().unwrap_or("")
+                };
+                let base = base.trim_end_matches(['.', ' ']);
+                if !base.is_empty() {
+                    components.push(base);
+                }
+            }
         }
     }
     format!(

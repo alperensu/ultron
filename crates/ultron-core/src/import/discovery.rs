@@ -292,6 +292,10 @@ pub fn is_project_dir(path: &str, filters: &Filters) -> bool {
     if !p.is_absolute() || p.parent().is_none() {
         return false; // göreli yol veya sürücü kökü
     }
+    // Düz yerel sürücü yolu değil ya da kasayla ilişkili: dosya sistemine dokunmadan elenir.
+    if crate::policy::workspace_path_forbidden(p) {
+        return false;
+    }
     let key = normalized_project_path(path);
     if key.len() <= 3 || key == normalized_project_path(&filters.home.to_string_lossy()) {
         return false;
