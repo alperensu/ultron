@@ -22,7 +22,7 @@ use ultron_core::trash::Trash;
 use ultron_core::{Paths, turn_grant};
 use ultrond::memory_contracts::{
     ChatRefVerifier, MemoryApplication, MemoryError, MemoryTelegramPort, MemoryToolPort,
-    TelegramCaptureRequest, VerifiedTelegramUpdate,
+    TelegramCaller, TelegramCaptureRequest, VerifiedTelegramUpdate,
 };
 use ultrond::memory_service::{
     MemoryService, MemoryServiceConfig, capture_fingerprint, delete_fingerprint, update_fingerprint,
@@ -208,7 +208,7 @@ async fn ui_and_telegram_double_accept_creates_one_note() {
     let ui_svc = e.svc.clone();
     let (a, b) = tokio::join!(
         ui_svc.resolve_suggestion("ui-1".into(), s.id.clone(), true, s.candidate_hash.clone()),
-        tg_svc.resolve_memory_suggestion(TG_USER, "tgr-1".into(), s.id.clone(), true, s.candidate_hash.clone()),
+        tg_svc.resolve_memory_suggestion(TelegramCaller::private(TG_USER), "tgr-1".into(), s.id.clone(), true, s.candidate_hash.clone()),
     );
     let (a, b) = (a.unwrap(), b.unwrap());
     assert_eq!(a.status, SuggestionStatus::Accepted);
@@ -355,34 +355,34 @@ async fn engine_has_no_write_surface_and_telegram_cannot_edit() {
 #[tokio::test]
 async fn telegram_capture_search_and_replay_rules() {
     let e = env();
-    let a = e.svc.capture_memory(TG_USER, tg("Telegramdan gelen telgrafnot", "r-1", 100)).await.unwrap();
+    let a = e.svc.capture_memory(TelegramCaller::private(TG_USER), tg("Telegramdan gelen telgrafnot", "r-1", 100)).await.unwrap();
     assert_eq!(a.visibility, Visibility::Private);
     assert!(!a.remote_allowed, "/not otomatik remote_allowed olmaz");
     // Aynı update + aynı içerik: aynı sonuç, tek not.
-    let b = e.svc.capture_memory(TG_USER, tg("Telegramdan gelen telgrafnot", "r-1", 100)).await.unwrap();
+    let b = e.svc.capture_memory(TelegramCaller::private(TG_USER), tg("Telegramdan gelen telgrafnot", "r-1", 100)).await.unwrap();
     assert_eq!(a.id, b.id);
     assert_eq!(note_files(&e.root, "inbox"), 1);
     // Aynı update kimliği başka içerik veya başka istek kimliğiyle: reddedilir (replay/spoof).
-    assert_eq!(e.svc.capture_memory(TG_USER, tg("başka içerik", "r-1", 100)).await.unwrap_err(), MemoryError::Conflict);
+    assert_eq!(e.svc.capture_memory(TelegramCaller::private(TG_USER), tg("başka içerik", "r-1", 100)).await.unwrap_err(), MemoryError::Conflict);
     assert_eq!(
-        e.svc.capture_memory(TG_USER, tg("Telegramdan gelen telgrafnot", "r-2", 100)).await.unwrap_err(),
+        e.svc.capture_memory(TelegramCaller::private(TG_USER), tg("Telegramdan gelen telgrafnot", "r-2", 100)).await.unwrap_err(),
         MemoryError::Conflict
     );
     assert_eq!(note_files(&e.root, "inbox"), 1);
     // Yetkisiz kullanıcı ve geçersiz update kimliği.
     assert_eq!(
-        e.svc.capture_memory(1, tg("x y z", "r-3", 101)).await.unwrap_err(),
+        e.svc.capture_memory(TelegramCaller::private(1), tg("x y z", "r-3", 101)).await.unwrap_err(),
         MemoryError::Unauthorized(AuthzDenied::NotAllowed)
     );
-    assert_eq!(e.svc.capture_memory(TG_USER, tg("x y z", "r-3", 0)).await.unwrap_err(), MemoryError::InvalidRequest);
+    assert_eq!(e.svc.capture_memory(TelegramCaller::private(TG_USER), tg("x y z", "r-3", 0)).await.unwrap_err(), MemoryError::InvalidRequest);
     // Arama yalnız remote_allowed (private telegram notu görünmez).
-    assert!(e.svc.search_memory(TG_USER, "telgrafnot".into(), None).await.unwrap().is_empty());
+    assert!(e.svc.search_memory(TelegramCaller::private(TG_USER), "telgrafnot".into(), None).await.unwrap().is_empty());
     let shared = captured(&e.svc, "n-s", "paylasilan telgrafnot", None, true).await;
-    let hits = e.svc.search_memory(TG_USER, "telgrafnot".into(), None).await.unwrap();
+    let hits = e.svc.search_memory(TelegramCaller::private(TG_USER), "telgrafnot".into(), None).await.unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].item.id, shared.item.id);
     assert_eq!(
-        e.svc.search_memory(7, "telgrafnot".into(), None).await.unwrap_err(),
+        e.svc.search_memory(TelegramCaller::private(7), "telgrafnot".into(), None).await.unwrap_err(),
         MemoryError::Unauthorized(AuthzDenied::NotAllowed)
     );
 }
@@ -394,7 +394,7 @@ async fn telegram_resolves_new_note_only_and_cannot_edit_existing_via_suggestion
     let upd = seed_update_suggestion(&e, &note.item.id, note.item.revision).await;
     let err = e
         .svc
-        .resolve_memory_suggestion(TG_USER, "tgr-u".into(), upd.id.clone(), true, upd.candidate_hash.clone())
+        .resolve_memory_suggestion(TelegramCaller::private(TG_USER), "tgr-u".into(), upd.id.clone(), true, upd.candidate_hash.clone())
         .await
         .unwrap_err();
     assert_eq!(err, MemoryError::Unauthorized(AuthzDenied::UseDesktop));
@@ -591,7 +591,7 @@ async fn masking_happens_before_clipping_for_title_and_receipt_excerpt() {
     assert!(!vault_contains(&e.root, "pppppppppp"), "ham sır diskte yok");
     assert!(!vault_contains(&e.root, "qqqqqqqqqq"), "ham sır diskte yok");
     // Telegram yolu aynı.
-    let t = e.svc.capture_memory(TG_USER, tg(&text, "r-mk", 500)).await.unwrap();
+    let t = e.svc.capture_memory(TelegramCaller::private(TG_USER), tg(&text, "r-mk", 500)).await.unwrap();
     assert!(!t.title.contains("pppppppppp"));
     assert!(!vault_contains(&e.root, "pppppppppp"));
 }
@@ -604,14 +604,14 @@ async fn reserved_request_id_prefixes_are_rejected() {
         assert_eq!(e.svc.refresh(id.into()).await.unwrap_err(), MemoryError::InvalidRequest);
     }
     // Telegram'ın kendi `tg-<update>` ad alanı masaüstü girdisiyle çakışamaz.
-    let a = e.svc.capture_memory(TG_USER, tg("telegram notu", "r-1", 100)).await.unwrap();
+    let a = e.svc.capture_memory(TelegramCaller::private(TG_USER), tg("telegram notu", "r-1", 100)).await.unwrap();
     assert!(!a.id.as_str().is_empty());
 }
 
 #[tokio::test]
 async fn telegram_replay_never_returns_metadata_added_later_on_desktop() {
     let e = env();
-    let a = e.svc.capture_memory(TG_USER, tg("telegramdan not", "r-1", 300)).await.unwrap();
+    let a = e.svc.capture_memory(TelegramCaller::private(TG_USER), tg("telegramdan not", "r-1", 300)).await.unwrap();
     let upd = MemoryUpdateRequest {
         request_id: "late-1".into(),
         id: a.id.clone(),
@@ -624,7 +624,7 @@ async fn telegram_replay_never_returns_metadata_added_later_on_desktop() {
         },
     };
     e.svc.update(upd).await.unwrap();
-    let again = e.svc.capture_memory(TG_USER, tg("telegramdan not", "r-1", 300)).await.unwrap();
+    let again = e.svc.capture_memory(TelegramCaller::private(TG_USER), tg("telegramdan not", "r-1", 300)).await.unwrap();
     let dump = format!("{:?}{}{}{:?}{:?}", again.id, again.title, again.summary, again.tags, again.project);
     assert!(!dump.contains("gizli"), "replay sonradan eklenen gizli meta veriyi sızdırmamalı");
 }
@@ -637,7 +637,7 @@ async fn telegram_cannot_probe_suggestion_kind_without_the_candidate_hash() {
     let wrong = Sha256Hash::of(b"yanlis");
     // Yanlış hash: tür ayrımı (UseDesktop) değil, genel Conflict.
     assert_eq!(
-        e.svc.resolve_memory_suggestion(TG_USER, "tgr-o".into(), upd.id.clone(), true, wrong).await.unwrap_err(),
+        e.svc.resolve_memory_suggestion(TelegramCaller::private(TG_USER), "tgr-o".into(), upd.id.clone(), true, wrong).await.unwrap_err(),
         MemoryError::Conflict
     );
 }
@@ -901,7 +901,7 @@ async fn markdown_and_unicode_secrets_in_capture_never_reach_disk_or_index() {
     ];
     for (i, text) in inputs.iter().enumerate() {
         let d = e.svc.capture(cap(&format!("md-{i}"), text)).await.unwrap();
-        let tg = e.svc.capture_memory(TG_USER, tg(text, &format!("tgmd-{i}"), 900 + i as i64)).await.unwrap();
+        let tg = e.svc.capture_memory(TelegramCaller::private(TG_USER), tg(text, &format!("tgmd-{i}"), 900 + i as i64)).await.unwrap();
         let _ = (d, tg);
     }
     let sir = format!("{}{}", "SENTETIK", "SIR123456");
@@ -935,7 +935,7 @@ async fn telegram_search_returns_only_sanitized_full_text_fields() {
         })
         .await
         .unwrap();
-    let hits = e.svc.search_memory(TG_USER, "telefonsozcuk".into(), None).await.unwrap();
+    let hits = e.svc.search_memory(TelegramCaller::private(TG_USER), "telefonsozcuk".into(), None).await.unwrap();
     assert_eq!(hits.len(), 1);
     let dump = format!("{:?}{:?}{:?}{:?}", hits[0].item.title, hits[0].item.summary, hits[0].item.tags, hits[0].snippet);
     assert!(!dump.contains("<|im_start|>"), "{dump}");
@@ -949,7 +949,7 @@ async fn telegram_resolve_response_never_carries_candidate_content() {
     let s = seed_suggestion(&e, "gizli-onerı-basligi").await;
     let r = e
         .svc
-        .resolve_memory_suggestion(TG_USER, "tgr-n".into(), s.id.clone(), true, s.candidate_hash.clone())
+        .resolve_memory_suggestion(TelegramCaller::private(TG_USER), "tgr-n".into(), s.id.clone(), true, s.candidate_hash.clone())
         .await
         .unwrap();
     assert_eq!(r.status, SuggestionStatus::Accepted);
@@ -1008,4 +1008,72 @@ async fn receipts_and_candidates_use_the_full_secret_pipeline() {
     let c = &list.items[0].candidate;
     let dump = format!("{}{}{}", c.title, c.summary, c.body);
     assert!(!dump.contains("MySuperSecret123"), "{dump}");
+}
+
+fn write_bad(root: &Path, name: &str) -> PathBuf {
+    let dir = root.join("inbox");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, "---\nid: [unterminated\n---\nsentetik govde\n").unwrap();
+    path
+}
+
+#[tokio::test]
+async fn problem_list_tracks_refresh_and_rebuild_and_drops_resolved_files() {
+    let e = env();
+    e.svc.capture(cap("pl-1", "sentetik temiz not")).await.unwrap();
+    let initial = e.svc.problems().await.unwrap();
+    assert!(initial.scanned_at.is_none() && initial.items.is_empty());
+
+    let bad = write_bad(&e.root, "bozuk-bir.md");
+    e.svc.refresh("pl-rf1".into()).await.unwrap();
+    let list = e.svc.problems().await.unwrap();
+    assert!(list.scan_complete && !list.truncated);
+    assert_eq!(list.items.len(), 1, "{list:?}");
+    assert!(list.items[0].locator.ends_with("bozuk-bir.md"));
+    // Hash ve ham içerik yok; Debug konumu gizler.
+    let wire = serde_json::to_string(&list).unwrap();
+    assert!(!wire.contains("content_hash") && !wire.contains("sentetik govde"), "{wire}");
+    assert!(!format!("{:?}", list.items[0]).contains("bozuk-bir"));
+
+    // Çözülen dosya bir sonraki yenilemede listeden düşer.
+    std::fs::remove_file(&bad).unwrap();
+    e.svc.refresh("pl-rf2".into()).await.unwrap();
+    assert!(e.svc.problems().await.unwrap().items.is_empty());
+
+    // Yeniden kurulum da listeyi günceller.
+    write_bad(&e.root, "bozuk-iki.md");
+    e.svc.rebuild_index().await.unwrap();
+    let after = e.svc.problems().await.unwrap();
+    assert!(after.scan_complete);
+    assert_eq!(after.items.len(), 1, "{after:?}");
+    assert!(after.items[0].locator.ends_with("bozuk-iki.md"));
+}
+
+#[tokio::test]
+async fn problem_locator_strips_bidi_and_format_characters() {
+    let e = env();
+    let junk = "\u{202E}\u{200B}\u{0600}\u{06DD}\u{070F}\u{180E}\u{FEFF}\u{FFF9}\u{FFFA}\u{FFFB}\u{E0001}";
+    write_bad(&e.root, &format!("gizli{junk}fdp-üğş.md"));
+    e.svc.refresh("pl-bidi".into()).await.unwrap();
+    let list = e.svc.problems().await.unwrap();
+    assert_eq!(list.items.len(), 1, "{list:?}");
+    let loc = &list.items[0].locator;
+    for c in junk.chars() {
+        assert!(!loc.contains(c), "{c:?} kaldı: {loc:?}");
+    }
+    assert!(loc.ends_with("fdp-üğş.md"), "{loc:?}");
+}
+
+#[tokio::test]
+async fn incomplete_scan_is_reported_and_problem_cap_truncates() {
+    let e = env();
+    for i in 0..2105 {
+        write_bad(&e.root, &format!("bozuk-{i:04}.md"));
+    }
+    e.svc.refresh("pl-big".into()).await.unwrap();
+    let list = e.svc.problems().await.unwrap();
+    assert!(!list.scan_complete, "tarama bütçeyi aştı; eksik işaretlenmeli");
+    assert!(list.truncated);
+    assert_eq!(list.items.len(), ultron_core::memory::MAX_PROBLEMS);
 }

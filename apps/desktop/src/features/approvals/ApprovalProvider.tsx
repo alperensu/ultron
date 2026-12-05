@@ -82,7 +82,8 @@ export function ApprovalProvider({ children }: { children: ReactNode }) {
     };
     track(bridge.onEvent((event) => {
       if (disposed) return;
-      if (event.kind !== "approval_requested" && event.kind !== "approval_resolved") return;
+      // Gölge puan olayı yalnız uyandırır; puan servisin kalıcı kaydından yeniden okunur.
+      if (event.kind !== "approval_requested" && event.kind !== "approval_resolved" && event.kind !== "approval_shadow_scored") return;
       revision.current++;
       if (event.kind === "approval_resolved" && typeof event.payload === "object" && event.payload !== null) {
         const payload = event.payload as { approval_id?: string; status?: ApprovalStatus };

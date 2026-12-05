@@ -1,6 +1,8 @@
 // Tauri köprüsü: Rust tiplerinin aynası + sahte köprü (UI testleri için).
 // Webview yalnızca Tauri komutları ve `ultron://event` ile konuşur; token burada yoktur.
 
+import { createFakeMemory, type FakeMemoryControl, type FakeMemoryOptions } from "../features/memory/fakeMemory";
+
 export type EngineId = "claude" | "codex" | "agy";
 
 export interface ProjectInfo {
@@ -147,6 +149,185 @@ export interface SendRequest {
   elevated?: boolean;
 }
 
+
+// --- Hafıza (Aşama 5a) ---
+// Rust `ultron_core::memory` sözleşmesinin aynası. Webview not yolu, belirteç veya motor aracı görmez.
+
+export type MemoryType = "user" | "project" | "home" | "tool" | "person" | "rule" | "decision";
+export type MemoryVisibility = "private" | "project" | "shared";
+export type MemorySensitivity = "normal" | "personal" | "finance";
+export type MemoryIndexState = "indexed" | "pending" | "stale" | "conflict" | "quarantined" | "inactive";
+export type MemoryClaimStatus = "claimed" | "verified" | "user_authored";
+export type MemorySuggestionStatus = "pending" | "accepted" | "rejected" | "conflict";
+export type MemoryIndexStatus = "ready" | "rebuilding" | "degraded";
+
+export interface MemoryItemView {
+  id: string;
+  memory_type: MemoryType;
+  title: string;
+  summary: string;
+  project: string | null;
+  visibility: MemoryVisibility;
+  remote_allowed: boolean;
+  sensitivity: MemorySensitivity;
+  revision: number;
+  content_hash: string;
+  created_at: string;
+  updated_at: string;
+  review_at: string | null;
+  tags: string[];
+  index_state: MemoryIndexState;
+  receipt_count: number;
+}
+
+export type MemorySourceRef =
+  | { kind: "event"; chat_id: string; seq_from: number; seq_to: number }
+  | { kind: "file"; locator: string; content_hash: string }
+  | { kind: "import"; importer: string; source_hash: string; record_key: string };
+
+export interface MemoryReceiptView {
+  hash: string;
+  source: MemorySourceRef;
+  claim_status: MemoryClaimStatus;
+  captured_at: string;
+  excerpt: string;
+  evidence_available: boolean;
+}
+
+export interface MemoryItemDetail {
+  item: MemoryItemView;
+  body: string;
+  receipts: MemoryReceiptView[];
+}
+
+export interface MemorySearchHit {
+  item: MemoryItemView;
+  snippet: string;
+}
+
+export interface MemoryPage<T> {
+  items: T[];
+  next_cursor: string | null;
+}
+
+export interface MemoryRefreshReport {
+  scanned: number;
+  changed: number;
+  conflicts: number;
+  quarantined: number;
+  index_status: MemoryIndexStatus;
+}
+
+export type MemorySuggestionTarget = { kind: "new" } | { kind: "update"; id: string; expected_revision: number };
+
+export interface MemorySuggestionCandidate {
+  target: MemorySuggestionTarget;
+  memory_type: MemoryType;
+  title: string;
+  summary: string;
+  body: string;
+  tags: string[];
+  project: string | null;
+}
+
+export interface MemorySuggestion {
+  id: string;
+  chat_id: string;
+  logical_turn_id: string;
+  end_seq: number;
+  candidate: MemorySuggestionCandidate;
+  candidate_hash: string;
+  receipts: string[];
+  status: MemorySuggestionStatus;
+  created_at: string;
+  decided_at: string | null;
+  decided_by: "desktop" | "telegram" | "recovery" | null;
+}
+
+export type MemoryProblemKind = "conflict" | "quarantined";
+/** Kapalı sorun kodu kümesi (daemon `MemoryProblemCode`). */
+export type MemoryProblemCode =
+  | "invalid_yaml" | "yaml_alias" | "yaml_tag" | "unknown_schema" | "invalid_field" | "too_large" | "too_deep"
+  | "not_utf8" | "reparse" | "invalid_locator" | "private_remote" | "remote_without_visibility" | "duplicate_id"
+  | "id_mismatch" | "secret_detected" | "unreadable" | "conflict" | "quarantined";
+/** Son taramada dizine alınamayan not dosyası; konum kasaya göreli, ham içerik yok. */
+export interface MemoryProblem {
+  kind: MemoryProblemKind;
+  locator: string;
+  code: MemoryProblemCode;
+  message: string;
+}
+export interface MemoryProblemList {
+  /** `null`: servis henüz tarama bitirmedi. */
+  scanned_at: string | null;
+  items: MemoryProblem[];
+  truncated: boolean;
+  /** `false`: tarama bütçeyi aştı, liste eksik olabilir. */
+  scan_complete: boolean;
+}
+
+/** Kısmi düzenleme: alan yok = dokunma; `project: null` = projeden ayır. */
+export interface MemoryPatch {
+  title?: string;
+  summary?: string;
+  body?: string;
+  tags?: string[];
+  project?: string | null;
+  visibility?: MemoryVisibility;
+  remote_allowed?: boolean;
+  sensitivity?: MemorySensitivity;
+}
+
+export interface MemoryListArgs {
+  cursor?: string;
+  limit?: number;
+  project?: string;
+  memory_type?: MemoryType;
+}
+export interface MemorySearchArgs {
+  query: string;
+  project?: string;
+  limit?: number;
+}
+/** Masaüstü yakalaması: sohbet referansı ve kaynak yolu yoktur; kaynağı daemon yazar. */
+export interface MemoryCaptureArgs {
+  request_id: string;
+  text: string;
+  title?: string;
+  project?: string;
+  tags?: string[];
+}
+export interface MemoryUpdateArgs {
+  request_id: string;
+  id: string;
+  expected_revision: number;
+  patch: MemoryPatch;
+}
+export interface MemoryDeleteArgs {
+  request_id: string;
+  id: string;
+  expected_revision: number;
+}
+export interface MemorySuggestionsArgs {
+  status?: MemorySuggestionStatus;
+  cursor?: string;
+  limit?: number;
+}
+export interface MemoryResolveArgs {
+  request_id: string;
+  id: string;
+  accept: boolean;
+  expected_candidate_hash: string;
+}
+
+/** Servisin yerel gölge puanı; yalnız bilgi, karar kaynağı değildir. */
+export interface ApprovalShadow {
+  p_safe: number;
+  model: string;
+  prompt_version: string;
+  measured_at: string;
+}
+
 export type ApprovalStatus = "pending" | "approved" | "denied" | "expired";
 export type RiskCategory = "Delete" | "GitHistory" | "Deploy" | "Finance" | "Secrets" | "Install" | "SystemConfig" | "Publish";
 /** Servisin maskelediği kalıcı kayıt; onaylayıcı sırrı bu sözleşmenin parçası değildir. */
@@ -161,6 +342,8 @@ export interface Approval {
   created_at: string;
   resolved_at: string | null;
   resolved_by: "desktop" | "telegram" | "approver" | "timeout" | "restart" | null;
+  /** Eski kayıtlarda ve ölçüm yokken yok/null; sayı uydurulmaz. */
+  shadow?: ApprovalShadow | null;
 }
 export interface ApprovalPage { approvals: Approval[]; next_cursor: string | null }
 export interface PolicyConfig {
@@ -228,6 +411,16 @@ export interface Bridge {
   routeMessage(text: string): Promise<RouteResult>;
   importCatalog(path: string): Promise<CatalogImportReport>;
   importProjects(): Promise<ProjectImportReport>;
+  memoryList(args?: MemoryListArgs): Promise<MemoryPage<MemoryItemView>>;
+  memoryGet(id: string): Promise<MemoryItemDetail>;
+  memorySearch(args: MemorySearchArgs): Promise<MemoryPage<MemorySearchHit>>;
+  memoryCapture(args: MemoryCaptureArgs): Promise<MemoryItemDetail>;
+  memoryUpdate(args: MemoryUpdateArgs): Promise<MemoryItemDetail>;
+  memoryDelete(args: MemoryDeleteArgs): Promise<{ id: string }>;
+  memorySuggestions(args?: MemorySuggestionsArgs): Promise<MemoryPage<MemorySuggestion>>;
+  memoryResolveSuggestion(args: MemoryResolveArgs): Promise<MemorySuggestion>;
+  memoryRefresh(requestId: string): Promise<MemoryRefreshReport>;
+  memoryProblems(): Promise<MemoryProblemList>;
   status(): Promise<{ version: string; pid: number; running_turns: number; default_engine: EngineId }>;
   /** `ultron://event` aboneliği; dönen işlev aboneliği bırakır. */
   onEvent(handler: (ev: StoredEvent) => void): Promise<() => void>;
@@ -236,6 +429,7 @@ export interface Bridge {
 }
 
 // --- Tip yardımcıları ---
+
 
 export function isBridgeError(value: unknown): value is BridgeError {
   if (typeof value !== "object" || value === null) return false;
@@ -326,6 +520,16 @@ export function createTauriBridge(): Bridge {
     routeMessage: (text) => call("route_message", { text }),
     importCatalog: (path) => call("import_catalog", { path }),
     importProjects: () => call("import_projects", {}),
+    memoryList: (args = {}) => call("memory_list", { ...args }),
+    memoryGet: (id) => call("memory_get", { id }),
+    memorySearch: (args) => call("memory_search", { ...args }),
+    memoryCapture: (args) => call("memory_capture", { ...args }),
+    memoryUpdate: (args) => call("memory_update", { ...args }),
+    memoryDelete: (args) => call("memory_delete", { ...args }),
+    memorySuggestions: (args = {}) => call("memory_suggestions", { ...args }),
+    memoryResolveSuggestion: (args) => call("memory_resolve_suggestion", { ...args }),
+    memoryRefresh: (request_id) => call("memory_refresh", { request_id }),
+    memoryProblems: () => call("memory_problems"),
     status: () => call("status"),
     onEvent: (handler) => listenTo<StoredEvent>(EVENT_NAME, handler),
     onDaemonState: (handler) => listenTo<DaemonState>(DAEMON_EVENT, handler),
@@ -358,6 +562,10 @@ export interface FakeBridgeOptions {
   searchHits?: SearchHit[];
   /** Yalnız testler: ilk abonelikle zamanlayıcıdan yayınlanan olaylar. */
   stream?: { events: StoredEvent[]; eventsPerSecond?: number; delayMs?: number };
+  /** Yalnız testler: sentetik hafıza notları/öneriler (JSON ile taşınabilir). */
+  memory?: FakeMemoryOptions;
+  /** Yalnız testler: ilk daemon aboneliğinden sonra sırayla yayınlanan servis durumları. */
+  daemonStream?: { states: DaemonState[]; delayMs?: number };
   /** Yalnız sentetik test verisi: sohbetleri ve olayları bu localStorage anahtarında saklar. */
   persistenceKey?: string;
 }
@@ -371,6 +579,8 @@ export interface FakeBridge extends Bridge {
   /** Zamanlayıcıyı ve test aboneliklerini temizler. */
   dispose(): void;
   readonly calls: Array<{ cmd: string; args: unknown[] }>;
+  /** Yalnız testler: hafıza komutlarını geciktirir, reddeder veya durumunu gösterir. */
+  readonly memory: FakeMemoryControl;
 }
 
 export function createFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
@@ -406,8 +616,14 @@ export function createFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
   };
   events.forEach(trackTurn);
   const eventHandlers = new Set<(ev: StoredEvent) => void>();
+  const daemonTimers = new Set<ReturnType<typeof setTimeout>>();
   const daemonHandlers = new Set<(s: DaemonState) => void>();
   const calls: FakeBridge["calls"] = [];
+  const fakeMemory = createFakeMemory(opts.memory, (cmd, args) => {
+    calls.push({ cmd, args });
+    if (opts.failWith) throw opts.failWith;
+  });
+  let daemonStreamStarted = false;
   let streamIndex = 0;
   let streamTimer: ReturnType<typeof setTimeout> | undefined;
   let streamStarted = false;
@@ -521,14 +737,20 @@ export function createFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
       return { id };
     }),
     calls,
+    memory: fakeMemory.control,
     emit,
     dispose: () => {
+      daemonTimers.forEach(clearTimeout);
+      daemonTimers.clear();
       clearTimeout(streamTimer);
       streamTimer = undefined;
       eventHandlers.clear();
       daemonHandlers.clear();
     },
-    emitDaemonState: (s) => daemonHandlers.forEach((h) => h(s)),
+    emitDaemonState: (s) => {
+      if (s.state === "ready") fakeMemory.onReconnect();
+      daemonHandlers.forEach((h) => h(s));
+    },
     listProjects: () => run("list_projects", [], () => ({ projects: opts.projects ?? [] })),
     listChats: (args) =>
       run("list_chats", [args], () => ({
@@ -614,6 +836,16 @@ export function createFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
     importCatalog: (path) => run("import_catalog", [path], () => ({ ...(opts.catalogImportReport ?? { imported: 0, updated: 0 }) })),
     importProjects: () =>
       run("import_projects", [], () => ({ ...(opts.projectImportReport ?? { dry_run: false, rows: [], created: 0, notes_updated: 0, summarizer: "null", unmatched_sessions: 0 }) })),
+    memoryList: (args = {}) => fakeMemory.list(args),
+    memoryGet: (id) => fakeMemory.get(id),
+    memorySearch: (args) => fakeMemory.search(args),
+    memoryCapture: (args) => fakeMemory.capture(args),
+    memoryUpdate: (args) => fakeMemory.update(args),
+    memoryDelete: (args) => fakeMemory.delete(args),
+    memorySuggestions: (args = {}) => fakeMemory.suggestions(args),
+    memoryResolveSuggestion: (args) => fakeMemory.resolve(args),
+    memoryRefresh: (requestId) => fakeMemory.refresh(requestId),
+    memoryProblems: () => fakeMemory.problems(),
     status: () =>
       run("status", [], () => ({ version: "test", pid: 0, running_turns: activeChats.size, default_engine: opts.defaultEngine ?? "claude" })),
     onEvent: async (h) => {
@@ -629,6 +861,18 @@ export function createFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
     },
     onDaemonState: async (h) => {
       daemonHandlers.add(h);
+      const stream = opts.daemonStream;
+      if (stream && !daemonStreamStarted) {
+        daemonStreamStarted = true;
+        stream.states.forEach((state, index) => {
+          const timer = setTimeout(() => {
+            daemonTimers.delete(timer);
+            if (state.state === "ready") fakeMemory.onReconnect();
+            daemonHandlers.forEach((handler) => handler(state));
+          }, (stream.delayMs ?? 400) * (index + 1));
+          daemonTimers.add(timer);
+        });
+      }
       return () => daemonHandlers.delete(h);
     },
   };

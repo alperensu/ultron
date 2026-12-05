@@ -234,6 +234,8 @@ pub enum Request {
     MemoryRefresh {
         request_id: String,
     },
+    /// Son taramanın çakışma/karantina dosyaları (indeksli olmayanlar); yalnız onaylayıcı.
+    MemoryProblems,
     /// Salt okunur gölge karşılaştırma raporu; puan yazma isteği yoktur. `from`/`to`
     /// `YYYY-AA-GG` (Europe/Istanbul günü) verilirse `since_days` yerine pencere olur.
     ApprovalsShadowReport {
@@ -276,7 +278,7 @@ impl Request {
                 }
                 mem::validate_page_limit(*limit, mem::MAX_PAGE_LIMIT)
             }
-            Request::MemoryGet { .. } => Ok(()),
+            Request::MemoryGet { .. } | Request::MemoryProblems => Ok(()),
             Request::MemorySearch { query, project, limit } => {
                 mem::validate_query(query)?;
                 if let Some(project) = project {
@@ -343,6 +345,7 @@ impl Request {
                 | Request::MemorySuggestions { .. }
                 | Request::MemoryResolveSuggestion { .. }
                 | Request::MemoryRefresh { .. }
+                | Request::MemoryProblems
                 | Request::ApprovalsShadowReport { .. }
                 | Request::MemoryToolSearch { .. }
                 | Request::MemoryToolGet { .. }
@@ -788,6 +791,7 @@ impl std::fmt::Debug for Request {
                 .field("accept", accept)
                 .finish_non_exhaustive(),
             Request::MemoryRefresh { .. } => f.write_str("MemoryRefresh { .. }"),
+            Request::MemoryProblems => f.write_str("MemoryProblems"),
             Request::ApprovalsShadowReport { since_days, from, to } => f
                 .debug_struct("ApprovalsShadowReport")
                 .field("since_days", since_days)

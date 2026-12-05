@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { ApprovalCard } from "./features/approvals/ApprovalCard";
 import "./features/approvals/approvals.css";
+import { MemoryList } from "./features/memory/MemoryList";
+import "./features/memory/memory.css";
 import {
   CapsuleButton,
   Chip,
@@ -64,7 +66,16 @@ export function KitchenSink() {
                 id: "example-approval", chat_id: null, engine: "claude", category: "Delete", reason: "Örnek: dosya silmek için onay gerekiyor.",
                 action_json: JSON.stringify({ Shell: { command: "rm example.txt; token=[MASKED]", cwd: "/example" } }), status: "pending",
                 created_at: exampleCreated, resolved_at: null, resolved_by: null,
+                shadow: { p_safe: 0.87, model: "örnek", prompt_version: "örnek", measured_at: exampleCreated },
               }} onResolve={(_id, approve) => setApprovalResolved(approve ? "Örnek işlem onaylandı." : "Örnek işlem reddedildi.")} /></div>}
+            </GroupedList>
+
+            <GroupedList header="Hafıza satırı (örnek)" footer="Örnek veri; gerçek not değildir.">
+              <MemoryList onOpen={() => undefined} rows={[{ snippet: null, item: {
+                id: "00000000-0000-4000-8000-000000000001", memory_type: "user", title: "Örnek tercih notu", summary: "Örnek özet metni.",
+                project: null, visibility: "shared", remote_allowed: true, sensitivity: "normal", revision: 1, content_hash: "sha256:örnek",
+                created_at: exampleCreated, updated_at: exampleCreated, review_at: null, tags: ["örnek"], index_state: "indexed", receipt_count: 1,
+              } }]} />
             </GroupedList>
 
             <GroupedList header="Satırlar" footer="Düğme satırı basınca küçülür; durağan satır küçülmez.">

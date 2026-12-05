@@ -23,3 +23,11 @@ it("eksik katalog listelerini başlangıçta ve sohbet yenilemede boş listeye �
     fake.dispose();
   }
 });
+
+it("yönlendirici /hafiza yolunu Hafıza ekranına çözer ve bilinmeyen yolları Bugün'e bırakır", async () => {
+  const { parseRoute } = await import("./router");
+  expect(parseRoute("/hafiza")).toEqual({ name: "memory" });
+  expect(parseRoute("/hafiza/")).toEqual({ name: "memory" });
+  expect(parseRoute("/hafiza/gizli")).toEqual({ name: "today" });
+  expect(parseRoute("/ayarlar")).toEqual({ name: "settings" });
+});

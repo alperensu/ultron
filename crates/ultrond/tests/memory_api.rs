@@ -213,6 +213,7 @@ async fn auth_matrix_requester_approver_and_engine_token() {
         Request::MemorySearch { query: "zeytin".into(), project: None, limit: None },
         Request::MemoryCapture(capture_req("cap-r", "x")),
         Request::MemoryRefresh { request_id: "ref-r".into() },
+        Request::MemoryProblems,
         Request::MemorySuggestions { status: None, cursor: None, limit: None },
         Request::ApprovalsShadowReport { since_days: None, from: None, to: None },
     ];
@@ -534,4 +535,56 @@ async fn ancestor_links_deny_recursive_reads_but_not_plain_listing() {
     .unwrap();
     assert!(data["decision"] == "Allow", "{data}");
     h.shutdown().await;
+}
+
+#[tokio::test]
+async fn problems_list_quarantined_files_for_the_desktop_only_and_never_index_them() {
+    let (_tmp, paths, vault) = setup();
+    let h = start(&paths, cfg_with_vault(&vault)).await;
+    let mut admin = approver(&h).await;
+    let ok: MemoryItemDetail =
+        serde_json::from_value(call(&mut admin, Request::MemoryCapture(capture_req("cap-p", "Sentetik zeytin notu"))).await.unwrap()).unwrap();
+    // Bozuk ön bilgili (sentetik) bir dış dosya: karantina/çakışma olarak raporlanmalı, indekslenmemeli.
+    std::fs::create_dir_all(vault.join("inbox")).unwrap();
+    std::fs::write(vault.join("inbox").join("bozuk.md"), "---
+id: [unterminated
+---
+sentetik karantina-gövdesi
+").unwrap();
+    let report: Value = call(&mut admin, Request::MemoryRefresh { request_id: "ref-p".into() }).await.unwrap();
+    assert!(report["conflicts"].as_u64().unwrap() + report["quarantined"].as_u64().unwrap() >= 1, "{report}");
+    let list: ultron_core::memory::MemoryProblemList =
+        serde_json::from_value(call(&mut admin, Request::MemoryProblems).await.unwrap()).unwrap();
+    assert!(list.scanned_at.is_some());
+    assert!(!list.truncated);
+    let found = list.items.iter().find(|p| p.locator.ends_with("bozuk.md")).expect("bozuk dosya listede olmalı");
+    assert!(!found.message.is_empty());
+    assert!(list.scan_complete);
+    // Mutlak yol, ham içerik ve model/dosya hata metni yok.
+    let wire = serde_json::to_string(&list).unwrap();
+    assert!(!wire.contains(&*vault.to_string_lossy()), "mutlak kasa yolu sızdı");
+    assert!(!wire.contains("karantina-gövdesi"), "ham içerik sızdı");
+    assert!(!wire.contains("content_hash"), "içerik özeti sızdı");
+    assert!(!found.locator.starts_with('/') && !found.locator.contains(':'));
+    // Dizinli listede/aramada görünmez; yalnız temiz not vardır.
+    let page: MemoryPage<MemoryItemView> = serde_json::from_value(
+        call(&mut admin, Request::MemoryList { cursor: None, limit: None, project: None, memory_type: None }).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, ok.item.id);
+    let search: MemoryPage<MemorySearchHit> = serde_json::from_value(
+        call(&mut admin, Request::MemorySearch { query: "karantina-gövdesi".into(), project: None, limit: None }).await.unwrap(),
+    )
+    .unwrap();
+    assert!(search.items.is_empty());
+    // Engine/Telegram kitleleri yalnız indeksli ve kitleye açık kayıtları görür (sorun listesi onlara kapalı).
+    let db = Db::open(&paths.db).unwrap();
+    for audience in [ultron_core::memory::Audience::Telegram, ultron_core::memory::Audience::Engine] {
+        let page = db.memory_list(audience, None).unwrap();
+        assert!(page.items.iter().all(|item| item.index_state == ultron_core::memory::IndexState::Indexed));
+        assert!(page.items.iter().all(|item| item.id != ok.item.id), "özel not kitleye sızdı");
+    }
+    let mut requester = Client::connect(h.pipe_name(), h.token()).await.unwrap();
+    assert_eq!(call(&mut requester, Request::MemoryProblems).await.unwrap_err(), "yetkisiz: onaylayıcı rolü gerekli");
 }

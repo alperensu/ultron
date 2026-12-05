@@ -6,15 +6,14 @@ test("sidebar_navigation_and_context_menu", async ({ page }) => {
   await page.goto("/");
   const sidebar = page.getByRole("complementary", { name: "Kenar çubuğu" });
 
-  // Maket v2 sırası; arka ucu olmayan Bildirimler/Hafıza yok, üstte sekme çubuğu yok.
-  for (const name of ["Yeni sohbet", "Ara", "Bugün", "Ayarlar"]) {
+  // Maket v2 sırası; arka ucu olmayan Bildirimler yok, Hafıza (Aşama 5a) artık gerçek, üstte sekme çubuğu yok.
+  for (const name of ["Yeni sohbet", "Ara", "Bugün", "Hafıza", "Hızlı not", "Ayarlar"]) {
     await expect(sidebar.getByRole("button", { name, exact: true })).toBeVisible();
   }
   for (const heading of ["Sabitlenenler", "Projeler", "Projesiz sohbetler"]) {
     await expect(sidebar.getByText(heading, { exact: true })).toBeVisible();
   }
   await expect(page.getByText("Bildirimler")).toHaveCount(0);
-  await expect(page.getByText("Hafıza")).toHaveCount(0);
   await expect(page.getByRole("tablist")).toHaveCount(0);
   await expect(sidebar.getByText("Servis hazır")).toBeVisible();
 

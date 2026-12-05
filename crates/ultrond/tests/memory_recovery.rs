@@ -341,6 +341,8 @@ async fn truncated_scan_defers_only_when_a_committed_file_cannot_be_located() {
     // Ertelenen işlem yenilemeyi kilitlemez: Degraded ile sürer.
     let rep = svc.refresh("tr-rf".into()).await.unwrap();
     assert_eq!(rep.index_status, ultron_core::memory::MemoryIndexStatus::Degraded);
+    // Ertelenen not varken tarama "tamam" sayılmaz; liste eksik olarak işaretlenir.
+    assert!(!svc.problems().await.unwrap().scan_complete);
 }
 
 #[tokio::test]

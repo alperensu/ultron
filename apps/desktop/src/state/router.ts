@@ -1,12 +1,13 @@
 import { useSyncExternalStore } from "react";
 
-/** Küçük yol yöneticisi: "/" Bugün, "/chat/:id" Sohbet, "/ayarlar" Ayarlar. */
-export type Route = { name: "today" } | { name: "chat"; chatId: string } | { name: "settings" };
+/** Küçük yol yöneticisi: "/" Bugün, "/chat/:id" Sohbet, "/hafiza" Hafıza, "/ayarlar" Ayarlar. */
+export type Route = { name: "today" } | { name: "chat"; chatId: string } | { name: "memory" } | { name: "settings" };
 
 export function parseRoute(pathname: string): Route {
   const chat = /^\/chat\/([^/]+)\/?$/.exec(pathname);
   if (chat) return { name: "chat", chatId: decodeURIComponent(chat[1]!) };
   if (pathname === "/ayarlar") return { name: "settings" };
+  if (pathname === "/hafiza" || pathname === "/hafiza/") return { name: "memory" };
   return { name: "today" };
 }
 

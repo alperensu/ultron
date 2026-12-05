@@ -161,6 +161,48 @@ impl Db {
         rows.into_iter().map(|(id, ts)| Ok((MemoryId::parse(&id)?, ts))).collect()
     }
 
+    /// Bekleyen YALNIZ yeni-not önerisi kimlikleri (`created_at` azalan, `id` artan). Uygunluk
+    /// (durum + yeni-not hedefi) ve `exclude` kümesi SQL'de, LIMIT'ten ÖNCE uygulanır: uygun
+    /// olmayan çok sayıda satır uygun olanı aç bırakamaz. `exclude` en çok 1024 kimlik (JSON
+    /// dizisi olarak tek parametre). Masaüstü ve Telegram; Engine reddedilir.
+    pub fn memory_pending_new_suggestion_ids(&self, audience: Audience, exclude: &[MemoryId], limit: usize) -> Result<Vec<MemoryId>> {
+        if audience == Audience::Engine {
+            return Err(anyhow::Error::from(ContractError::InvalidField));
+        }
+        if exclude.len() > 1024 {
+            return Err(anyhow::Error::from(ContractError::InvalidField));
+        }
+        let limit = limit.clamp(1, MAX_SUGGESTION_PAGE_LIMIT as usize);
+        let excluded = serde_json::to_string(&exclude.iter().map(|id| id.as_str()).collect::<Vec<_>>())?;
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM memory_suggestions
+             WHERE status = 'pending' AND target_id IS NULL
+               AND json_extract(candidate_json, '$.target.kind') = 'new'
+               AND id NOT IN (SELECT value FROM json_each(?1))
+             ORDER BY created_at DESC, id ASC LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![excluded, i64::try_from(limit)?], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(|id| Ok(MemoryId::parse(&id)?)).collect()
+    }
+
+    /// Verilen kimlikler arasından hâlâ `pending` olanlar (en çok 256 kimlik, tek JSON parametresi).
+    /// Telegram nonce tablosu temizliği "artık bekleyen değil" kararını bununla doğrular.
+    pub fn memory_pending_suggestion_ids_among(&self, audience: Audience, ids: &[MemoryId]) -> Result<Vec<MemoryId>> {
+        if audience == Audience::Engine || ids.len() > 256 {
+            return Err(anyhow::Error::from(ContractError::InvalidField));
+        }
+        let wanted = serde_json::to_string(&ids.iter().map(|id| id.as_str()).collect::<Vec<_>>())?;
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM memory_suggestions WHERE status = 'pending' AND id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let rows = stmt.query_map(params![wanted], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(|id| Ok(MemoryId::parse(&id)?)).collect()
+    }
+
     /// Aynı revizyon yeniden indekslenirken makbuz kanıt durumunu çift yönlü senkronlar:
     /// `present` listesindeki `(hash, kanıt_var)` için `evidence_state` yazılır (yükseltme VE
     /// düşürme); `dropped` makbuzları bu revizyonun bağlantılarından çıkarılır. Yalnız masaüstü.

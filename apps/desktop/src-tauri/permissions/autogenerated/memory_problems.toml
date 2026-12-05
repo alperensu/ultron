@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-memory-problems"
+description = "Enables the memory_problems command without any pre-configured scope."
+commands.allow = ["memory_problems"]
+
+[[permission]]
+identifier = "deny-memory-problems"
+description = "Denies the memory_problems command without any pre-configured scope."
+commands.deny = ["memory_problems"]

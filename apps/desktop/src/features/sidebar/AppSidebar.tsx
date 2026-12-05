@@ -10,6 +10,7 @@ import { SidebarSearch } from "./SidebarSearch";
 import { buildSidebarRows, ROW_HEIGHT, visibleRange } from "./sidebarRows";
 import "./sidebar.css";
 import { useApprovals } from "../approvals/ApprovalProvider";
+import { useQuickCapture } from "../memory/QuickCapture";
 
 interface MenuState {
   chat: ChatInfo;
@@ -26,6 +27,7 @@ export function AppSidebar() {
   const expanded = useAppState((s) => s.expandedProjects);
   const daemon = useAppState((s) => s.daemon);
   const approvals = useApprovals();
+  const quickCapture = useQuickCapture();
 
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
@@ -111,6 +113,19 @@ export function AppSidebar() {
         }}
       >
         Bugün
+      </SidebarItem>
+      <SidebarItem
+        icon="folder"
+        active={route.name === "memory" && !searching}
+        onClick={() => {
+          leaveSearch();
+          navigate("/hafiza");
+        }}
+      >
+        Hafıza
+      </SidebarItem>
+      <SidebarItem icon="plus" onClick={quickCapture.open}>
+        Hızlı not
       </SidebarItem>
 
       {error ? (

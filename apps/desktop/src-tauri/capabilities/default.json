@@ -34,6 +34,16 @@
     "allow-route-message",
     "allow-import-catalog",
     "allow-import-projects",
-    "allow-status"
+    "allow-status",
+    "allow-memory-list",
+    "allow-memory-get",
+    "allow-memory-search",
+    "allow-memory-capture",
+    "allow-memory-update",
+    "allow-memory-delete",
+    "allow-memory-suggestions",
+    "allow-memory-resolve-suggestion",
+    "allow-memory-refresh",
+    "allow-memory-problems"
   ]
 }

@@ -108,7 +108,8 @@ impl Bridge {
                     | Request::MemorySearch { .. } | Request::MemoryCapture(_)
                     | Request::MemoryUpdate(_) | Request::MemoryDelete { .. }
                     | Request::MemorySuggestions { .. } | Request::MemoryResolveSuggestion { .. }
-                    | Request::MemoryRefresh { .. } | Request::ApprovalsShadowReport { .. }
+                    | Request::MemoryRefresh { .. } | Request::MemoryProblems
+                    | Request::ApprovalsShadowReport { .. }
             )
         {
             // Sır yalnız Rust köprüsünde kalır; normal bağlantıya veya motor ortamına taşınmaz.

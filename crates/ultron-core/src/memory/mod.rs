@@ -16,3 +16,4 @@ pub mod suggestions;
 pub mod tools;
 
 pub use contracts::*;
+pub use reconcile::MemoryProblemCode;

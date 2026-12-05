@@ -52,7 +52,7 @@ use ultron_core::memory::{
     IndexState, MAX_PAGE_LIMIT, MAX_SUGGESTION_PAGE_LIMIT, MemoryBudget, MemoryCaller,
     MemoryCaptureRequest, MemoryContext, MemoryContextItem, MemoryId, MemoryItemDetail,
     MemoryItemView, MemoryOp, MemoryOperation, MemoryOperationKind, MemoryOperationState,
-    MemoryPage, MemoryPatch, MemoryRefreshReport, MemoryIndexStatus, MemorySearchHit,
+    MemoryPage, MemoryPatch, MemoryProblem, MemoryProblemCode, MemoryProblemKind, MemoryProblemList, MemoryRefreshReport, MemoryIndexStatus, MemorySearchHit,
     MemorySuggestion, MemoryType, MemoryUpdateRequest, OperationSource, Receipt, Revision,
     Sensitivity, Sha256Hash, ShadowReport, SourceRef, SuggestionStatus, SuggestionTarget,
     authorize, check_visibility_pair, request_fingerprint, validate_cursor,
@@ -63,7 +63,7 @@ use ultron_core::turn_grant;
 
 use crate::memory_contracts::{
     BoxFuture, ChatRefVerifier, MemoryApplication, MemoryError, MemoryTelegramPort, MemoryToolPort,
-    TelegramCaptureRequest,
+    PendingSuggestionRef, TelegramCaller, TelegramCaptureRequest,
 };
 
 /// Motor aracı bağlam bütçesi (Aşama 5a varsayılanı: en çok 2.000 token üst tahmini).
@@ -105,6 +105,8 @@ struct Inner {
     /// Canlı izinli kullanıcı listesi (varsa statik `telegram_user_id` yerine geçer).
     live_allow: std::sync::OnceLock<std::sync::Arc<std::sync::RwLock<ultron_core::config::TelegramConfig>>>,
     write_lock: Mutex<()>,
+    /// Son tamamlanan taramanın çakışma/karantina listesi (bellek içi; ham içerik yok).
+    problems: std::sync::Mutex<MemoryProblemList>,
 }
 
 impl MemoryService {
@@ -117,6 +119,7 @@ impl MemoryService {
                 telegram_user_id: config.telegram_user_id,
                 live_allow: std::sync::OnceLock::new(),
                 write_lock: Mutex::new(()),
+                problems: std::sync::Mutex::new(MemoryProblemList::default()),
             }),
         }
     }
@@ -1354,6 +1357,33 @@ struct Counts {
     changed: u32,
     conflicts: u32,
     quarantined: u32,
+    problems: Vec<MemoryProblem>,
+}
+
+/// Konum kasaya göreli, biçim/yön denetim karakterlerinden arındırılmış ve maskelidir; mesaj kodun
+/// sabit eşlemesinden gelir (ham dosya/hata metni ve içerik özeti yok).
+fn problem(kind: MemoryProblemKind, locator: &str, code: MemoryProblemCode) -> MemoryProblem {
+    MemoryProblem {
+        kind,
+        locator: ultron_core::text_guard::mask_for_storage(&strip_format_chars(locator)).0,
+        code,
+        message: code.message_tr().to_string(),
+    }
+}
+
+/// Cc/Cf (bidi, sıfır genişlik, BOM, etiket, U+0600 sınıfı dahil) ve diğer izinli olmayan
+/// karakterleri atar: `text_guard::normalize` allowlist'tir (Cc, Cf, Co, Cn atılır); Unicode genel
+/// kategori tablosu için yeni bağımlılık gerekmez.
+fn strip_format_chars(text: &str) -> String {
+    ultron_core::text_guard::normalize(text).0
+}
+
+fn publish_problems(slot: &std::sync::Mutex<MemoryProblemList>, mut problems: Vec<MemoryProblem>, scan_complete: bool) {
+    let truncated = problems.len() > ultron_core::memory::MAX_PROBLEMS;
+    problems.truncate(ultron_core::memory::MAX_PROBLEMS);
+    if let Ok(mut slot) = slot.lock() {
+        *slot = MemoryProblemList { scanned_at: Some(Utc::now()), items: problems, truncated, scan_complete };
+    }
 }
 
 /// Altyapı hatası (DB/kilit/G-Ç) çakışma değildir: yukarı verilir, sayaca yazılmaz.
@@ -1409,12 +1439,14 @@ impl Inner {
                     self.deactivate_path(&locator)?;
                     counts.changed += 1;
                 }
-                Delta::Conflict { locator, .. } => {
+                Delta::Conflict { locator, code, .. } => {
                     counts.conflicts += 1;
+                    counts.problems.push(problem(MemoryProblemKind::Conflict, &locator, code.into()));
                     self.deactivate_path(&locator)?;
                 }
-                Delta::Quarantined { locator, .. } => {
+                Delta::Quarantined { locator, code, .. } => {
                     counts.quarantined += 1;
+                    counts.problems.push(problem(MemoryProblemKind::Quarantined, &locator, code.into()));
                     self.deactivate_path(&locator)?;
                 }
                 // Makbuz zinciri bozuldu: yeniden indekslenir; okunur makbuz kalmadıysa not
@@ -1425,6 +1457,7 @@ impl Inner {
                 }
             }
         }
+        publish_problems(&self.problems, std::mem::take(&mut counts.problems), !report.truncated && skip.is_empty());
         Ok(MemoryRefreshReport {
             scanned: u32::try_from(report.files_seen).unwrap_or(u32::MAX),
             changed: counts.changed,
@@ -1447,8 +1480,10 @@ impl Inner {
             Err(e) => {
                 if e == MemoryError::Quarantined {
                     counts.quarantined += 1;
+                    counts.problems.push(problem(MemoryProblemKind::Quarantined, locator, MemoryProblemCode::Quarantined));
                 } else {
                     counts.conflicts += 1;
+                    counts.problems.push(problem(MemoryProblemKind::Conflict, locator, MemoryProblemCode::Conflict));
                 }
                 self.deactivate_path(locator)
             }
@@ -1516,6 +1551,7 @@ impl Inner {
         let now = Utc::now();
         let mut records = Vec::new();
         let (mut conflicts, mut quarantined) = (0u32, 0u32);
+        let mut problems: Vec<MemoryProblem> = Vec::new();
         for delta in report.deltas {
             match delta {
                 Delta::New { note } => {
@@ -1531,12 +1567,24 @@ impl Inner {
                     }
                     match rec {
                         Ok(r) => records.push(r),
-                        Err(MemoryError::Quarantined) => quarantined += 1,
-                        Err(_) => conflicts += 1,
+                        Err(MemoryError::Quarantined) => {
+                            quarantined += 1;
+                            problems.push(problem(MemoryProblemKind::Quarantined, &note.locator, MemoryProblemCode::Quarantined));
+                        }
+                        Err(_) => {
+                            conflicts += 1;
+                            problems.push(problem(MemoryProblemKind::Conflict, &note.locator, MemoryProblemCode::Conflict));
+                        }
                     }
                 }
-                Delta::Conflict { .. } => conflicts += 1,
-                Delta::Quarantined { .. } => quarantined += 1,
+                Delta::Conflict { locator, code, .. } => {
+                    conflicts += 1;
+                    problems.push(problem(MemoryProblemKind::Conflict, &locator, code.into()));
+                }
+                Delta::Quarantined { locator, code, .. } => {
+                    quarantined += 1;
+                    problems.push(problem(MemoryProblemKind::Quarantined, &locator, code.into()));
+                }
                 _ => {}
             }
         }
@@ -1547,6 +1595,7 @@ impl Inner {
         for record in &evidence {
             self.sync_evidence(record, &[])?;
         }
+        publish_problems(&self.problems, problems, true);
         Ok(MemoryRefreshReport { scanned, changed, conflicts, quarantined, index_status: MemoryIndexStatus::Ready })
     }
 }
@@ -1882,6 +1931,13 @@ impl MemoryApplication for MemoryService {
         })
     }
 
+    fn problems(&self) -> BoxFuture<'_, Result<MemoryProblemList, MemoryError>> {
+        Box::pin(async move {
+            authorize(MemoryCaller::Desktop, MemoryOp::List)?;
+            self.inner.problems.lock().map(|list| list.clone()).map_err(|_| MemoryError::Unavailable)
+        })
+    }
+
     fn refresh(&self, request_id: String) -> BoxFuture<'_, Result<MemoryRefreshReport, MemoryError>> {
         Box::pin(async move {
             authorize(MemoryCaller::Desktop, MemoryOp::Refresh)?;
@@ -1951,11 +2007,15 @@ fn telegram_safe_suggestion(s: MemorySuggestion) -> MemorySuggestion {
 }
 
 impl MemoryService {
-    fn check_telegram(&self, user_id: i64) -> Result<(), MemoryError> {
-        let allowed = match self.inner.live_allow.get() {
-            Some(settings) => settings.read().is_ok_and(|cfg| user_id > 0 && cfg.allowed_user_ids.contains(&user_id)),
-            None => self.inner.telegram_user_id == Some(user_id),
-        };
+    /// Savunma derinliği: ağ geçidi süzgecinden bağımsız olarak özel sohbet + izinli kullanıcı.
+    fn check_telegram(&self, caller: TelegramCaller) -> Result<(), MemoryError> {
+        let TelegramCaller { user_id, private_chat_id } = caller;
+        let allowed = user_id > 0
+            && user_id == private_chat_id
+            && match self.inner.live_allow.get() {
+                Some(settings) => settings.read().is_ok_and(|cfg| cfg.validate().is_ok() && cfg.allowed_user_ids.contains(&user_id)),
+                None => self.inner.telegram_user_id == Some(user_id),
+            };
         match allowed {
             true => Ok(()),
             false => Err(MemoryError::Unauthorized(ultron_core::memory::AuthzDenied::NotAllowed)),
@@ -1964,9 +2024,9 @@ impl MemoryService {
 }
 
 impl MemoryTelegramPort for MemoryService {
-    fn capture_memory(&self, user_id: i64, request: TelegramCaptureRequest) -> BoxFuture<'_, Result<MemoryItemView, MemoryError>> {
+    fn capture_memory(&self, caller: TelegramCaller, request: TelegramCaptureRequest) -> BoxFuture<'_, Result<MemoryItemView, MemoryError>> {
         Box::pin(async move {
-            self.check_telegram(user_id)?;
+            self.check_telegram(caller)?;
             authorize(MemoryCaller::Telegram, MemoryOp::Capture)?;
             request.validate().map_err(map_contract)?;
             // Sahte/boş güncelleme kimliği: Telegram güncelleme kimlikleri pozitiftir.
@@ -1996,9 +2056,9 @@ impl MemoryTelegramPort for MemoryService {
         })
     }
 
-    fn search_memory(&self, user_id: i64, query: String, limit: Option<u32>) -> BoxFuture<'_, Result<Vec<MemorySearchHit>, MemoryError>> {
+    fn search_memory(&self, caller: TelegramCaller, query: String, limit: Option<u32>) -> BoxFuture<'_, Result<Vec<MemorySearchHit>, MemoryError>> {
         Box::pin(async move {
-            self.check_telegram(user_id)?;
+            self.check_telegram(caller)?;
             let audience = authorize(MemoryCaller::Telegram, MemoryOp::Search)?;
             validate_query(&query).map_err(map_contract)?;
             validate_page_limit(limit, ENGINE_MAX_LIMIT).map_err(map_contract)?;
@@ -2024,14 +2084,14 @@ impl MemoryTelegramPort for MemoryService {
 
     fn resolve_memory_suggestion(
         &self,
-        user_id: i64,
+        caller: TelegramCaller,
         request_id: String,
         id: MemoryId,
         accept: bool,
         expected_candidate_hash: Sha256Hash,
     ) -> BoxFuture<'_, Result<MemorySuggestion, MemoryError>> {
         Box::pin(async move {
-            self.check_telegram(user_id)?;
+            self.check_telegram(caller)?;
             self.blocking(move |s| {
                 let _guard = s.lock()?;
                 s.resolve_suggestion(
@@ -2043,6 +2103,47 @@ impl MemoryTelegramPort for MemoryService {
                     &expected_candidate_hash,
                 )
                 .map(telegram_safe_suggestion)
+            })
+            .await
+        })
+    }
+
+    fn confirm_pending(&self, caller: TelegramCaller, ids: Vec<MemoryId>) -> BoxFuture<'_, Result<Vec<MemoryId>, MemoryError>> {
+        Box::pin(async move {
+            self.check_telegram(caller)?;
+            if ids.len() > 256 {
+                return Err(MemoryError::InvalidRequest);
+            }
+            self.blocking(move |s| {
+                s.db.memory_pending_suggestion_ids_among(Audience::Telegram, &ids).map_err(|e| map_anyhow(&e))
+            })
+            .await
+        })
+    }
+
+    fn pending_suggestions(&self, caller: TelegramCaller, exclude: Vec<MemoryId>) -> BoxFuture<'_, Result<Vec<PendingSuggestionRef>, MemoryError>> {
+        Box::pin(async move {
+            self.check_telegram(caller)?;
+            if exclude.len() > 1024 {
+                return Err(MemoryError::InvalidRequest);
+            }
+            self.blocking(move |s| {
+                // Uygunluk (bekleyen + yeni not) ve dışlama kümesi SQL'de LIMIT'ten önce uygulanır;
+                // tarama tavanı yoktur. Aday içeriği okunmaz: yalnız kimlik ve hash döner.
+                let ids = s
+                    .db
+                    .memory_pending_new_suggestion_ids(Audience::Telegram, &exclude, 10)
+                    .map_err(|e| map_anyhow(&e))?;
+                let mut out = Vec::new();
+                for id in ids {
+                    let Some(sug) = s.db.memory_get_suggestion(&id, Audience::Telegram).map_err(|e| map_anyhow(&e))? else {
+                        continue;
+                    };
+                    if sug.status == SuggestionStatus::Pending && !sug.candidate.modifies_existing() {
+                        out.push(PendingSuggestionRef { id: sug.id, candidate_hash: sug.candidate_hash });
+                    }
+                }
+                Ok(out)
             })
             .await
         })

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-memory-resolve-suggestion"
+description = "Enables the memory_resolve_suggestion command without any pre-configured scope."
+commands.allow = ["memory_resolve_suggestion"]
+
+[[permission]]
+identifier = "deny-memory-resolve-suggestion"
+description = "Denies the memory_resolve_suggestion command without any pre-configured scope."
+commands.deny = ["memory_resolve_suggestion"]

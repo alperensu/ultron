@@ -1,6 +1,8 @@
 import { useEffect } from "react";
 import { AppSidebar } from "./features/sidebar/AppSidebar";
 import { Chat } from "./screens/Chat";
+import { Memory } from "./screens/Memory";
+import { QuickCaptureProvider } from "./features/memory/QuickCapture";
 import { Settings } from "./screens/Settings";
 import { QuotaProvider } from "./features/quota/QuotaProvider";
 import { Today } from "./screens/Today";
@@ -16,17 +18,19 @@ export function Shell() {
   useEffect(() => store.start(), [store]);
 
   return (
-    <QuotaProvider><ApprovalProvider>
+    <QuotaProvider><ApprovalProvider><QuickCaptureProvider>
       <div className="ui-shell">
         <AppSidebar />
         {route.name === "chat" ? (
           <Chat key={route.chatId} chatId={route.chatId} />
+        ) : route.name === "memory" ? (
+          <Memory />
         ) : route.name === "settings" ? (
           <Settings />
         ) : (
           <Today />
         )}
       </div>
-    </ApprovalProvider></QuotaProvider>
+    </QuickCaptureProvider></ApprovalProvider></QuotaProvider>
   );
 }

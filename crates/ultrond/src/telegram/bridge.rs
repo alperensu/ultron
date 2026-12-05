@@ -17,6 +17,8 @@ use super::approval_callbacks::CallbackError;
 use super::client::{BotApiClient, BotApiError};
 use super::commands::{CommandProcessor, CommandResult};
 use super::contracts::*;
+use super::memory_callbacks::{self, MemoryCallbacks};
+use crate::memory_contracts::MemoryTelegramPort;
 use super::control::{DesktopPresence, GatewayHealth};
 use super::notifications::{self, InFlight, NotificationCursor, OriginReader, Outbound};
 
@@ -24,6 +26,7 @@ const OUTBOUND_CAPACITY: usize = 64;
 const MAX_ACTIVE_USERS: usize = 32;
 /// Komut yanıtları için replay'in dokunmadığı boş kuyruk payı.
 const OUTBOUND_RESERVE: usize = 16;
+const MEMORY_PROMPT_INTERVAL: Duration = Duration::from_secs(20);
 const APPROVAL_RETRY_CAP_SECS: u64 = 300;
 const APPROVAL_SEND_INTERVAL: Duration = Duration::from_millis(250);
 const APPROVAL_RECIPIENT_INTERVAL: Duration = Duration::from_secs(1);
@@ -65,6 +68,8 @@ pub struct GatewayDependencies {
     pub clock: Arc<dyn Clock>,
     pub presence: Arc<DesktopPresence>,
     pub config: Arc<RwLock<TelegramConfig>>,
+    /// `/not`, `/hafiza` ve öneri düğmeleri için dar hafıza girişi; `None` ise bu özellikler kapalıdır.
+    pub memory: Option<Arc<dyn MemoryTelegramPort>>,
     pub health: watch::Sender<GatewayHealth>,
     /// getMe sonrası, ilk update öncesi TurnService::set_bot_identity bağlanır.
     pub on_verified: Arc<dyn Fn(i64) -> Result<(), GatewayError> + Send + Sync>,
@@ -242,7 +247,10 @@ pub async fn run_gateway(deps: GatewayDependencies, cancel: CancellationToken) -
     let in_flight = notifications.in_flight_handle();
     let sending = send_loop(&deps, &child_cancel, outbound_rx, &counters, &in_flight);
     tokio::pin!(polling, sending);
-    let mut commands = CommandProcessor::new(deps.db.clone(), deps.app.clone(), deps.clock.clone());
+    let mut commands = CommandProcessor::new(deps.db.clone(), deps.app.clone(), deps.clock.clone()).with_memory(deps.memory.clone());
+    let memory_callbacks = deps.memory.as_ref().map(|port| Arc::new(MemoryCallbacks::new(
+        port.clone(), deps.transport.clone(), deps.config.clone(), deps.clock.clone())));
+    let memory_notices = memory_notification_loop(&deps, memory_callbacks.clone());
     let mut active = HashMap::new();
     let mut completions = JoinSet::new();
     let (approval_requests, requested) = mpsc::channel(OUTBOUND_RESERVE);
@@ -279,8 +287,21 @@ pub async fn run_gateway(deps: GatewayDependencies, cancel: CancellationToken) -
                             let result = if let Some(message) = &update.message {
                                 commands.message(bot, update.update_id, message, busy).await?
                             } else if let Some(callback) = &update.callback_query {
+                                let mut answer = "İşlendi.".to_string();
                                 let result = if let Some(result) = commands.selection(bot, update.update_id, callback, busy).await? { result }
-                                else {
+                                else if memory_callbacks::is_memory_callback(callback) {
+                                    // Hafıza önerisi düğmesi: araç onayı ad alanına hiç girmez.
+                                    if deps.db.accept_telegram_update(bot, update.update_id, user).map_err(|_| GatewayError::Unavailable)? {
+                                        deps.db.start_telegram_inbox(bot, update.update_id).map_err(|_| GatewayError::Unavailable)?;
+                                        let outcome = match &memory_callbacks {
+                                            Some(handler) => handler.handle_callback(callback).await,
+                                            None => Ok(memory_callbacks::STALE_TEXT.to_string()),
+                                        };
+                                        deps.db.complete_telegram_update(bot, update.update_id).map_err(|_| GatewayError::Unavailable)?;
+                                        answer = outcome.unwrap_or_else(|_| "Öneri işlenemedi.".to_string());
+                                    }
+                                    CommandResult::default()
+                                } else {
                                     if deps.db.accept_telegram_update(bot, update.update_id, user).map_err(|_| GatewayError::Unavailable)? {
                                         deps.db.start_telegram_inbox(bot, update.update_id).map_err(|_| GatewayError::Unavailable)?;
                                         let result = deps.callbacks.handle(callback, TurnOrigin::Telegram { user_id: user, private_chat_id: user, update_id: update.update_id }).await;
@@ -290,7 +311,7 @@ pub async fn run_gateway(deps: GatewayDependencies, cancel: CancellationToken) -
                                     CommandResult::default()
                                 };
                                 // Callback bildirimi başarısız olsa da kabul edilmiş tur replay edilmez.
-                                let _ = deps.transport.answer_callback_query(AnswerCallbackQuery { callback_query_id: callback.id.clone(), text: "İşlendi.".into() }).await;
+                                let _ = deps.transport.answer_callback_query(AnswerCallbackQuery { callback_query_id: callback.id.clone(), text: answer }).await;
                                 result
                             } else { CommandResult::default() };
                             for outbound in result.outbound { enqueue(&deps, &outbound_tx, &in_flight, outbound, &counters)?; }
@@ -334,12 +355,34 @@ pub async fn run_gateway(deps: GatewayDependencies, cancel: CancellationToken) -
         biased;
         result = main_loop => result,
         result = approval_notices => result.map_err(Into::into),
+        result = memory_notices => result.map_err(Into::into),
     };
     child_cancel.cancel();
     // Futures aşağıda drop edilir; spawned completion bekleyicileri kesin join edilir.
     completions.shutdown().await;
     result?;
     Ok(GatewayReport { rejected_updates: rejected, delivered_messages: counters.delivered.load(Ordering::Relaxed), failed_deliveries: counters.failed.load(Ordering::Relaxed) })
+}
+
+/// Bekleyen yeni-not önerileri için izinli kullanıcılara içeriksiz onay istemi gönderir; ağ hatası
+/// gönderimi bekletmez ve diğer yolları bloklamaz. Özellik kapalıysa asla dönmez.
+async fn memory_notification_loop(deps: &GatewayDependencies, callbacks: Option<Arc<MemoryCallbacks>>) -> Result<(), GatewayError> {
+    let Some(callbacks) = callbacks else { return std::future::pending().await; };
+    loop {
+        let mut wait = MEMORY_PROMPT_INTERVAL;
+        let mode = deps.config.read().map_err(|_| GatewayError::Unavailable)?.notify;
+        // Onay bildirimleriyle aynı kapı: masaüstündeki aktif kullanıcıya Telegram istemi gitmez.
+        if notifications::should_notify(mode, deps.presence.is_away(), false, false) {
+            for user in live_allowed(deps)? {
+                if let Err(memory_callbacks::PromptError::RateLimited(delay)) = callbacks.prompt_pending(user).await {
+                    wait = wait.max(delay);
+                    break;
+                }
+            }
+        }
+        let _ = callbacks.prune_expired();
+        deps.clock.sleep_until(deps.clock.now_monotonic() + wait).await;
+    }
 }
 
 async fn approval_notification_loop(deps: &GatewayDependencies, mut requests: mpsc::Receiver<i64>) -> Result<(), GatewayError> {
@@ -605,7 +648,7 @@ mod tests {
             let deps = GatewayDependencies {
                 db: self.db.clone(), log: self.deps_parts.0.clone(), approvals: self.deps_parts.1.clone(), app: self.app.clone(),
                 transport: self.transport.clone(), poller: self.poller.clone(), callbacks: self.callbacks.clone(), origins: self.origins.clone(),
-                presence: self.presence.clone(), clock, config: self.config.clone(), health, on_verified: Arc::new(|_| Ok(())),
+                presence: self.presence.clone(), clock, config: self.config.clone(), memory: None, health, on_verified: Arc::new(|_| Ok(())),
             };
             let cancel = CancellationToken::new();
             (cancel.clone(), tokio::spawn(run_gateway(deps, cancel)))

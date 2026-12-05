@@ -1228,3 +1228,106 @@ async fn desktop_receives_policy_violation_from_daemon() {
     follower.await.unwrap();
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn memory_commands_use_approver_role_and_requester_cannot_read_or_mutate() {
+    use ultron_core::ipc::Response;
+    use ultron_core::memory::{MemoryId, MemoryPatch, Revision};
+    use ultron_desktop::commands::{
+        MemoryCaptureArgs, MemoryDeleteArgs, MemoryIdArgs, MemoryListArgs, MemoryRefreshArgs,
+        MemorySearchArgs, MemorySuggestionsArgs, MemoryUpdateArgs, memory_capture_impl,
+        memory_delete_impl, memory_get_impl, memory_list_impl, memory_refresh_impl,
+        memory_resolve_suggestion_impl, memory_search_impl, memory_suggestions_impl, memory_update_impl,
+    };
+
+    let _env = ENV_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::from_root(tmp.path().join("ultron"));
+    paths.ensure().unwrap();
+    let vault = tmp.path().join("brain");
+    let pipe = format!(r"\\.\pipe\ultron-test-{}", uuid::Uuid::new_v4());
+    set_env("ULTRON_HOME", &paths.root);
+    set_env("ULTRON_QUOTA_HOME", tmp.path().join("quota-home"));
+    set_env("ULTRON_PIPE_NAME", &pipe);
+    let mut cfg = Config { summarizer: ultron_core::config::SummarizerMode::Off, ..test_config() };
+    cfg.memory.vault_path = Some(vault.to_string_lossy().into_owned());
+    let server = server::start(ServerConfig { paths: paths.clone(), pipe_name: pipe, cfg, engines: HashMap::new() })
+        .await
+        .unwrap();
+    let bridge = Bridge::new(paths, None);
+
+    // Requester rolü: hiçbir masaüstü hafıza isteği (okuma dahil) kabul edilmez.
+    let id = MemoryId::new();
+    let mut requester = bridge.connect().await.unwrap();
+    let requests = vec![
+        Request::MemoryList { cursor: None, limit: None, project: None, memory_type: None },
+        Request::MemoryGet { id: id.clone() },
+        Request::MemorySearch { query: "sentetik".into(), project: None, limit: None },
+        Request::MemoryCapture(ultron_core::memory::MemoryCaptureRequest {
+            request_id: "req-r".into(), text: "sentetik".into(), title: None, project: None, tags: vec![], chat_ref: None,
+        }),
+        Request::MemoryUpdate(ultron_core::memory::MemoryUpdateRequest {
+            request_id: "req-u".into(), id: id.clone(), expected_revision: Revision::FIRST,
+            patch: MemoryPatch { title: Some("x".into()), ..Default::default() },
+        }),
+        Request::MemoryDelete { request_id: "req-d".into(), id: id.clone(), expected_revision: Revision::FIRST },
+        Request::MemorySuggestions { status: None, cursor: None, limit: None },
+        Request::MemoryRefresh { request_id: "req-f".into() },
+        Request::MemoryProblems,
+        Request::MemoryResolveSuggestion {
+            request_id: "req-s".into(), id: id.clone(), accept: true,
+            expected_candidate_hash: ultron_core::memory::Sha256Hash::of(b"synthetic"),
+        },
+    ];
+    for request in requests {
+        requester.send(&request).await.unwrap();
+        assert!(matches!(requester.next().await.unwrap(), Some(Response::Error { message })
+            if message.contains("onaylayıcı rolü gerekli")), "requester kabul edildi: {request:?}");
+    }
+
+    // Onaylayıcı (masaüstü köprüsü): tam yaşam döngüsü, sentetik kasa ile.
+    let detail = memory_capture_impl(&bridge, MemoryCaptureArgs {
+        request_id: "req-cap-1".into(), text: "Sentetik kahve notu: sade kahve".into(),
+        title: Some("Sentetik kahve".into()), project: None, tags: vec![],
+    }).await.unwrap();
+    let json = serde_json::to_string(&detail).unwrap();
+    assert!(!json.contains(&*tmp.path().to_string_lossy()), "mutlak yol webview'e sızdı");
+    assert!(!detail.receipts.is_empty());
+    let page = memory_search_impl(&bridge, MemorySearchArgs { query: "kahve".into(), project: None, limit: None }).await.unwrap();
+    assert!(page.items.iter().any(|hit| hit.item.id == detail.item.id));
+    let got = memory_get_impl(&bridge, MemoryIdArgs { id: detail.item.id.clone() }).await.unwrap();
+    assert!(got.body.contains("sade kahve"));
+
+    let updated = memory_update_impl(&bridge, MemoryUpdateArgs {
+        request_id: "req-upd-1".into(), id: detail.item.id.clone(), expected_revision: detail.item.revision,
+        patch: MemoryPatch { title: Some("Sentetik kahve v2".into()), ..Default::default() },
+    }).await.unwrap();
+    assert_eq!(updated.item.revision.get(), detail.item.revision.get() + 1);
+    // Eski revision: son yazan kazanmaz, conflict hatası aynen iletilir.
+    let stale = memory_update_impl(&bridge, MemoryUpdateArgs {
+        request_id: "req-upd-2".into(), id: detail.item.id.clone(), expected_revision: detail.item.revision,
+        patch: MemoryPatch { title: Some("Eski yazım".into()), ..Default::default() },
+    }).await;
+    assert!(matches!(stale, Err(BridgeError::Daemon { message }) if message.contains("çakışması")));
+
+    // Onaylayıcı yolu: var olmayan öneri daemon'a ulaşır ve "bulunamadı" döner (rol hatası değil).
+    let missing = memory_resolve_suggestion_impl(&bridge, ultron_desktop::commands::MemoryResolveArgs {
+        request_id: "req-res-1".into(), id: MemoryId::new(), accept: true,
+        expected_candidate_hash: ultron_core::memory::Sha256Hash::of(b"synthetic"),
+    }).await;
+    assert!(matches!(&missing, Err(BridgeError::Daemon { message }) if message.contains("bulunamadı")), "{missing:?}");
+    let suggestions = memory_suggestions_impl(&bridge, MemorySuggestionsArgs { status: None, cursor: None, limit: None }).await.unwrap();
+    assert!(suggestions.items.is_empty());
+    let problems = ultron_desktop::commands::memory_problems_impl(&bridge).await.unwrap();
+    assert!(problems.items.is_empty());
+    let refreshed = memory_refresh_impl(&bridge, MemoryRefreshArgs { request_id: "req-ref-1".into() }).await.unwrap();
+    assert_eq!(refreshed.conflicts, 0);
+
+    memory_delete_impl(&bridge, MemoryDeleteArgs {
+        request_id: "req-del-1".into(), id: detail.item.id.clone(), expected_revision: updated.item.revision,
+    }).await.unwrap();
+    let list = memory_list_impl(&bridge, MemoryListArgs { cursor: None, limit: None, project: None, memory_type: None }).await.unwrap();
+    assert!(list.items.iter().all(|item| item.id != detail.item.id), "çöpe taşınan not listede kaldı");
+    drop(requester);
+    server.shutdown().await;
+}

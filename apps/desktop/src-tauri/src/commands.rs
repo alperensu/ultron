@@ -604,3 +604,230 @@ pub async fn status(b: Shared<'_>) -> Out<StatusResult> {
 pub async fn status_impl(bridge: &Bridge) -> Out<StatusResult> {
     request(bridge, Request::Status).await
 }
+
+// --- Hafıza (Aşama 5a) ---
+// Webview yalnız bu dar, tipli komutları görür. Motor aracı istekleri,
+// sohbet referansı (`chat_ref`), kaynak yolu ve gölge puan yazımı webview'den üretilemez; kimlik
+// (onaylayıcı) rolü yalnız `Bridge::request` içinde Rust tarafında seçilir.
+
+use ultron_core::memory::{
+    MemoryCaptureRequest, MemoryId, MemoryItemDetail, MemoryItemView, MemoryPage, MemoryPatch,
+    MemoryProblemList, MemoryRefreshReport, MemorySearchHit, MemorySuggestion, MemoryType, MemoryUpdateRequest, Revision,
+    Sha256Hash, SuggestionStatus,
+};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryListArgs {
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub memory_type: Option<MemoryType>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryIdArgs {
+    pub id: MemoryId,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemorySearchArgs {
+    pub query: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// Masaüstü yakalaması: sohbet referansı ve kaynak yolu yoktur; daemon kaynak görüntüsünü yazar.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryCaptureArgs {
+    pub request_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+impl std::fmt::Debug for MemorySearchArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemorySearchArgs").field("query_chars", &self.query.chars().count()).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for MemoryCaptureArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryCaptureArgs")
+            .field("request_id", &self.request_id)
+            .field("text_bytes", &self.text.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryUpdateArgs {
+    pub request_id: String,
+    pub id: MemoryId,
+    pub expected_revision: Revision,
+    pub patch: MemoryPatch,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryDeleteArgs {
+    pub request_id: String,
+    pub id: MemoryId,
+    pub expected_revision: Revision,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemorySuggestionsArgs {
+    #[serde(default)]
+    pub status: Option<SuggestionStatus>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryResolveArgs {
+    pub request_id: String,
+    pub id: MemoryId,
+    pub accept: bool,
+    pub expected_candidate_hash: Sha256Hash,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryRefreshArgs {
+    pub request_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryDeleted {
+    pub id: MemoryId,
+}
+
+/// Sınır doğrulaması istemcide de yapılır: geçersiz/aşırı büyük yük onaylayıcı bağlantısı açılmadan reddedilir.
+async fn memory_request<T: DeserializeOwned>(bridge: &Bridge, req: Request) -> Out<T> {
+    req.validate_memory().map_err(|e| BridgeError::Protocol { message: format!("geçersiz hafıza isteği: {e}") })?;
+    request(bridge, req).await
+}
+
+pub async fn memory_list_impl(bridge: &Bridge, args: MemoryListArgs) -> Out<MemoryPage<MemoryItemView>> {
+    memory_request(bridge, Request::MemoryList {
+        cursor: args.cursor, limit: args.limit, project: args.project, memory_type: args.memory_type,
+    }).await
+}
+
+pub async fn memory_get_impl(bridge: &Bridge, args: MemoryIdArgs) -> Out<MemoryItemDetail> {
+    memory_request(bridge, Request::MemoryGet { id: args.id }).await
+}
+
+pub async fn memory_search_impl(bridge: &Bridge, args: MemorySearchArgs) -> Out<MemoryPage<MemorySearchHit>> {
+    memory_request(bridge, Request::MemorySearch { query: args.query, project: args.project, limit: args.limit }).await
+}
+
+pub async fn memory_capture_impl(bridge: &Bridge, args: MemoryCaptureArgs) -> Out<MemoryItemDetail> {
+    memory_request(bridge, Request::MemoryCapture(MemoryCaptureRequest {
+        request_id: args.request_id, text: args.text, title: args.title, project: args.project,
+        tags: args.tags, chat_ref: None,
+    })).await
+}
+
+pub async fn memory_update_impl(bridge: &Bridge, args: MemoryUpdateArgs) -> Out<MemoryItemDetail> {
+    memory_request(bridge, Request::MemoryUpdate(MemoryUpdateRequest {
+        request_id: args.request_id, id: args.id, expected_revision: args.expected_revision, patch: args.patch,
+    })).await
+}
+
+pub async fn memory_delete_impl(bridge: &Bridge, args: MemoryDeleteArgs) -> Out<MemoryDeleted> {
+    let id = args.id.clone();
+    let _: serde_json::Value = memory_request(bridge, Request::MemoryDelete {
+        request_id: args.request_id, id: args.id, expected_revision: args.expected_revision,
+    }).await?;
+    Ok(MemoryDeleted { id })
+}
+
+pub async fn memory_suggestions_impl(bridge: &Bridge, args: MemorySuggestionsArgs) -> Out<MemoryPage<MemorySuggestion>> {
+    memory_request(bridge, Request::MemorySuggestions { status: args.status, cursor: args.cursor, limit: args.limit }).await
+}
+
+pub async fn memory_resolve_suggestion_impl(bridge: &Bridge, args: MemoryResolveArgs) -> Out<MemorySuggestion> {
+    memory_request(bridge, Request::MemoryResolveSuggestion {
+        request_id: args.request_id, id: args.id, accept: args.accept,
+        expected_candidate_hash: args.expected_candidate_hash,
+    }).await
+}
+
+pub async fn memory_problems_impl(bridge: &Bridge) -> Out<MemoryProblemList> {
+    memory_request(bridge, Request::MemoryProblems).await
+}
+
+pub async fn memory_refresh_impl(bridge: &Bridge, args: MemoryRefreshArgs) -> Out<MemoryRefreshReport> {
+    memory_request(bridge, Request::MemoryRefresh { request_id: args.request_id }).await
+}
+
+#[tauri::command]
+pub async fn memory_list(b: Shared<'_>, args: MemoryListArgs) -> Out<MemoryPage<MemoryItemView>> {
+    memory_list_impl(&b, args).await
+}
+
+#[tauri::command]
+pub async fn memory_get(b: Shared<'_>, args: MemoryIdArgs) -> Out<MemoryItemDetail> {
+    memory_get_impl(&b, args).await
+}
+
+#[tauri::command]
+pub async fn memory_search(b: Shared<'_>, args: MemorySearchArgs) -> Out<MemoryPage<MemorySearchHit>> {
+    memory_search_impl(&b, args).await
+}
+
+#[tauri::command]
+pub async fn memory_capture(b: Shared<'_>, args: MemoryCaptureArgs) -> Out<MemoryItemDetail> {
+    memory_capture_impl(&b, args).await
+}
+
+#[tauri::command]
+pub async fn memory_update(b: Shared<'_>, args: MemoryUpdateArgs) -> Out<MemoryItemDetail> {
+    memory_update_impl(&b, args).await
+}
+
+#[tauri::command]
+pub async fn memory_delete(b: Shared<'_>, args: MemoryDeleteArgs) -> Out<MemoryDeleted> {
+    memory_delete_impl(&b, args).await
+}
+
+#[tauri::command]
+pub async fn memory_suggestions(b: Shared<'_>, args: MemorySuggestionsArgs) -> Out<MemoryPage<MemorySuggestion>> {
+    memory_suggestions_impl(&b, args).await
+}
+
+#[tauri::command]
+pub async fn memory_resolve_suggestion(b: Shared<'_>, args: MemoryResolveArgs) -> Out<MemorySuggestion> {
+    memory_resolve_suggestion_impl(&b, args).await
+}
+
+#[tauri::command]
+pub async fn memory_problems(b: Shared<'_>) -> Out<MemoryProblemList> {
+    memory_problems_impl(&b).await
+}
+
+#[tauri::command]
+pub async fn memory_refresh(b: Shared<'_>, args: MemoryRefreshArgs) -> Out<MemoryRefreshReport> {
+    memory_refresh_impl(&b, args).await
+}

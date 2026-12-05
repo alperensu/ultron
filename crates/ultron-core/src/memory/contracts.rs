@@ -1787,6 +1787,51 @@ pub struct MemoryRefreshReport {
     pub index_status: MemoryIndexStatus,
 }
 
+/// Dizine alınamayan dosya sınıfı. Bu dosyalar `memory_items` içinde indeksli satır değildir;
+/// ham içerik tutulmaz, yalnız güvenli kod ve göreli konum bildirilir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryProblemKind {
+    Conflict,
+    Quarantined,
+}
+
+/// Son tarama sonucunda çakışma/karantinaya alınmış bir not dosyası. `locator` kasa köküne göre
+/// göreli, maskeli ve biçim/yön denetim karakterlerinden arındırılmıştır; mutlak yol, ham içerik,
+/// içerik özeti (hash) ve model/dosya hata metni taşımaz.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryProblem {
+    pub kind: MemoryProblemKind,
+    pub locator: String,
+    /// Kapalı sorun kodu kümesi.
+    pub code: super::reconcile::MemoryProblemCode,
+    /// Kullanıcıya gösterilecek Türkçe, koddan türetilen sabit metin.
+    pub message: String,
+}
+
+impl fmt::Debug for MemoryProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryProblem")
+            .field("kind", &self.kind)
+            .field("locator", &"<gizli>")
+            .field("code", &self.code)
+            .finish()
+    }
+}
+
+/// Son tamamlanan taramanın çakışma/karantina listesi. `scanned_at: None`: henüz tarama bitmedi.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MemoryProblemList {
+    pub scanned_at: Option<DateTime<Utc>>,
+    pub items: Vec<MemoryProblem>,
+    /// `MAX_PROBLEMS` aşıldı; liste kesildi.
+    pub truncated: bool,
+    /// Tarama bütçeyi (süre/dosya/delta) aşmadan bitti mi. `false` ise liste eksik olabilir.
+    pub scan_complete: bool,
+}
+
+pub const MAX_PROBLEMS: usize = 100;
+
 // ---------------------------------------------------------------------------------------------
 // Yetki matrisi
 // ---------------------------------------------------------------------------------------------

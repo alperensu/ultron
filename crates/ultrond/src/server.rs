@@ -341,6 +341,8 @@ struct DaemonGateway {
     settings: Arc<RwLock<ultron_core::config::TelegramConfig>>,
     clock: Arc<dyn Clock>, presence: Arc<DesktopPresence>, factory: TransportFactory,
     health: watch::Sender<GatewayHealth>,
+    /// Telegram `/not`, `/hafiza` ve öneri düğmeleri için dar hafıza girişi (kasa yoksa `None`).
+    memory: Option<Arc<dyn crate::memory_contracts::MemoryTelegramPort>>,
     transport: RwLock<Option<Arc<dyn TelegramTransport>>>,
     run: tokio::sync::Mutex<Option<GatewayRun>>,
 }
@@ -382,6 +384,7 @@ impl GatewayLifecycle for DaemonGateway {
             let approvals = self.approvals.clone(); let clock = self.clock.clone();
             let presence = self.presence.clone(); let settings = self.settings.clone(); let health = self.health.clone();
             let origins = Arc::new(DbOrigins { db: db.clone(), paths: self.paths.clone() });
+            let memory = self.memory.clone();
             let child = cancel.clone();
             let task = tokio::spawn(async move {
                 let maintenance = callbacks.maintain(child.clone());
@@ -392,7 +395,7 @@ impl GatewayLifecycle for DaemonGateway {
                         let deps = GatewayDependencies {
                             db: db.clone(), log: log.clone(), approvals: approvals.clone(), app: app.clone(),
                             transport: transport.clone(), poller: poller.clone(), callbacks: callbacks.clone(), origins: origins.clone(),
-                            clock: clock.clone(), presence: presence.clone(), config: settings.clone(), health: health.clone(),
+                            clock: clock.clone(), presence: presence.clone(), config: settings.clone(), memory: memory.clone(), health: health.clone(),
                             on_verified: Arc::new(move |id| service.set_bot_identity(Some(id))),
                         };
                         let error = match bridge::run_gateway(deps, child.clone()).await {
@@ -889,7 +892,8 @@ async fn start_inner(config: ServerConfig, deps: ServerDependencies) -> Result<S
     let gateway = Arc::new(DaemonGateway {
         db: db.clone(), log: log.clone(), paths: paths.clone(), approvals: approvals.clone(), app: app.clone(),
         settings: settings.clone(), clock: deps.clock, presence: presence.clone(), factory: deps.transport,
-        health, transport: RwLock::new(None), run: tokio::sync::Mutex::new(None),
+        health, memory: memory.clone().map(|m| m as Arc<dyn crate::memory_contracts::MemoryTelegramPort>),
+        transport: RwLock::new(None), run: tokio::sync::Mutex::new(None),
     });
     let telegram = Arc::new(TelegramControl::new(paths.clone(), settings, deps.credentials, gateway.clone())
         .map_err(|_| anyhow!("Telegram yönetimi başlatılamadı"))?);
@@ -1124,6 +1128,7 @@ async fn memory_dispatch(st: &State, request: Request) -> Result<Value, MemoryEr
             serde_json::to_value(svc.resolve_suggestion(request_id, id, accept, expected_candidate_hash).await?),
         ),
         Request::MemoryRefresh { request_id } => json(serde_json::to_value(svc.refresh(request_id).await?)),
+        Request::MemoryProblems => json(serde_json::to_value(svc.problems().await?)),
         Request::ApprovalsShadowReport { since_days, from, to } => {
             json(serde_json::to_value(svc.shadow_report(since_days, from, to).await?))
         }
@@ -1420,6 +1425,7 @@ async fn dispatch(
         | Request::MemorySuggestions { .. }
         | Request::MemoryResolveSuggestion { .. }
         | Request::MemoryRefresh { .. }
+        | Request::MemoryProblems
         | Request::ApprovalsShadowReport { .. }
         | Request::MemoryToolSearch { .. }
         | Request::MemoryToolGet { .. }) => {

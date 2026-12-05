@@ -7,6 +7,7 @@ pub mod commands;
 pub mod contracts;
 pub mod control;
 pub mod credentials;
+pub mod memory_callbacks;
 pub mod notifications;
 
 #[cfg(test)]

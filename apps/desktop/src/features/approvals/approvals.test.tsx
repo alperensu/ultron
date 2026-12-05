@@ -140,3 +140,34 @@ it("policy_notice_is_not_an_error_and_keeps_the_turn_running", () => {
   expect(snapshot.rows.at(-1)).not.toMatchObject({ tone: "error" });
   expect(snapshot.running).toBe(true);
 });
+
+it("approval_card_shows_fresh_shadow_score_and_hides_stale_or_failed_measurements", () => {
+  const created = new Date().toISOString();
+  const withShadow = (shadow: Approval["shadow"]): Approval => ({ ...pendingApproval(), created_at: created, shadow });
+  const fresh = { p_safe: 0.87, model: "örnek", prompt_version: "örnek", measured_at: new Date(Date.parse(created) + 800).toISOString() };
+  const view = render(<ApprovalCard approval={withShadow(fresh)} onResolve={vi.fn()} />);
+  expect(screen.getByText("yerel model: %87 güvenli (gölge)")).toBeInTheDocument();
+  // Puan yalnız bilgidir: yeni karar düğmesi eklemez.
+  expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["Onayla", "Reddet"]);
+  const cases: Array<[string, Approval["shadow"]]> = [
+    ["ölçüm yok (null)", null],
+    ["ölçüm yok (alan yok)", undefined],
+    ["başarısız (NaN)", { ...fresh, p_safe: Number.NaN }],
+    ["aralık dışı", { ...fresh, p_safe: 1.4 }],
+    ["bozuk zaman", { ...fresh, measured_at: "bozuk" }],
+    ["bayat (istekten önce ölçülmüş)", { ...fresh, measured_at: new Date(Date.parse(created) - 60_000).toISOString() }],
+  ];
+  for (const [, shadow] of cases) {
+    view.rerender(<ApprovalCard approval={withShadow(shadow)} onResolve={vi.fn()} />);
+    expect(screen.queryByText(/yerel model/)).toBeNull();
+  }
+});
+
+it("approval_inbox_renders_the_shadow_score_from_the_service_record", async () => {
+  const approval = pendingApproval("shadow-approval");
+  approval.shadow = { p_safe: 0.42, model: "örnek", prompt_version: "örnek", measured_at: new Date(Date.parse(approval.created_at) + 500).toISOString() };
+  const bridge = createFakeBridge({ approvals: [approval] });
+  render(<StoreProvider value={createAppStore(bridge)}><ApprovalProvider><ApprovalInbox /></ApprovalProvider></StoreProvider>);
+  const card = await screen.findByRole("article", { name: "Dosya silme" });
+  expect(within(card).getByText("yerel model: %42 güvenli (gölge)")).toBeInTheDocument();
+});

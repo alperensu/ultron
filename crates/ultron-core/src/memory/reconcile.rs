@@ -126,6 +126,79 @@ impl SafeCode {
     }
 }
 
+/// Masaüstüne giden kapalı sorun kodu kümesi: `SafeCode` değerleri + genel Çakışma/Karantina.
+/// Metin tek sabit eşlemeden (`message_tr`) türetilir; serbest metin taşınamaz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryProblemCode {
+    InvalidYaml,
+    YamlAlias,
+    YamlTag,
+    UnknownSchema,
+    InvalidField,
+    TooLarge,
+    TooDeep,
+    NotUtf8,
+    Reparse,
+    InvalidLocator,
+    PrivateRemote,
+    RemoteWithoutVisibility,
+    DuplicateId,
+    IdMismatch,
+    SecretDetected,
+    Unreadable,
+    Conflict,
+    Quarantined,
+}
+
+impl From<SafeCode> for MemoryProblemCode {
+    fn from(code: SafeCode) -> Self {
+        match code {
+            SafeCode::InvalidYaml => Self::InvalidYaml,
+            SafeCode::YamlAlias => Self::YamlAlias,
+            SafeCode::YamlTag => Self::YamlTag,
+            SafeCode::UnknownSchema => Self::UnknownSchema,
+            SafeCode::InvalidField => Self::InvalidField,
+            SafeCode::TooLarge => Self::TooLarge,
+            SafeCode::TooDeep => Self::TooDeep,
+            SafeCode::NotUtf8 => Self::NotUtf8,
+            SafeCode::Reparse => Self::Reparse,
+            SafeCode::InvalidLocator => Self::InvalidLocator,
+            SafeCode::PrivateRemote => Self::PrivateRemote,
+            SafeCode::RemoteWithoutVisibility => Self::RemoteWithoutVisibility,
+            SafeCode::DuplicateId => Self::DuplicateId,
+            SafeCode::IdMismatch => Self::IdMismatch,
+            SafeCode::SecretDetected => Self::SecretDetected,
+            SafeCode::Unreadable => Self::Unreadable,
+        }
+    }
+}
+
+impl MemoryProblemCode {
+    pub fn message_tr(self) -> &'static str {
+        match self {
+            Self::InvalidYaml => SafeCode::InvalidYaml.message_tr(),
+            Self::YamlAlias => SafeCode::YamlAlias.message_tr(),
+            Self::YamlTag => SafeCode::YamlTag.message_tr(),
+            Self::UnknownSchema => SafeCode::UnknownSchema.message_tr(),
+            Self::InvalidField => SafeCode::InvalidField.message_tr(),
+            Self::TooLarge => SafeCode::TooLarge.message_tr(),
+            Self::TooDeep => SafeCode::TooDeep.message_tr(),
+            Self::NotUtf8 => SafeCode::NotUtf8.message_tr(),
+            Self::Reparse => SafeCode::Reparse.message_tr(),
+            Self::InvalidLocator => SafeCode::InvalidLocator.message_tr(),
+            Self::PrivateRemote => SafeCode::PrivateRemote.message_tr(),
+            Self::RemoteWithoutVisibility => SafeCode::RemoteWithoutVisibility.message_tr(),
+            Self::DuplicateId => SafeCode::DuplicateId.message_tr(),
+            Self::IdMismatch => SafeCode::IdMismatch.message_tr(),
+            Self::SecretDetected => SafeCode::SecretDetected.message_tr(),
+            Self::Unreadable => SafeCode::Unreadable.message_tr(),
+            Self::Conflict => "Not çakışma nedeniyle indekslenmedi (sürüm veya kimlik uyuşmuyor).",
+            Self::Quarantined => "Not güvenlik nedeniyle indekslenmedi (karantina); ham içerik gösterilmez.",
+        }
+    }
+}
+
 fn code_of(e: ContractError) -> SafeCode {
     match e {
         ContractError::YamlAlias => SafeCode::YamlAlias,

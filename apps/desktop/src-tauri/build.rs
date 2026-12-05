@@ -28,6 +28,16 @@ fn main() {
             "import_catalog",
             "import_projects",
             "status",
+            "memory_list",
+            "memory_get",
+            "memory_search",
+            "memory_capture",
+            "memory_update",
+            "memory_delete",
+            "memory_suggestions",
+            "memory_resolve_suggestion",
+            "memory_refresh",
+            "memory_problems",
         ]),
     ))
     .expect("tauri derleme betiği başarısız");

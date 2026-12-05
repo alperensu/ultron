@@ -7,7 +7,7 @@ use std::pin::Pin;
 
 use ultron_core::memory::{
     AuthzDenied, ChatRef, ContractError, MemoryCaptureRequest, MemoryContext, MemoryId, MemoryItemDetail, MemoryItemView,
-    MemoryPage, MemoryRefreshReport, MemorySearchHit, MemorySuggestion, MemoryType, MemoryUpdateRequest,
+    MemoryPage, MemoryProblemList, MemoryRefreshReport, MemorySearchHit, MemorySuggestion, MemoryType, MemoryUpdateRequest,
     Revision, Sha256Hash, ShadowReport, SuggestionStatus, check_text, validate_request_id, MAX_CAPTURE_TEXT_BYTES,
 };
 
@@ -91,6 +91,8 @@ pub trait MemoryApplication: Send + Sync {
         expected_candidate_hash: Sha256Hash,
     ) -> BoxFuture<'_, Result<MemorySuggestion, MemoryError>>;
     fn refresh(&self, request_id: String) -> BoxFuture<'_, Result<MemoryRefreshReport, MemoryError>>;
+    /// Son taramanın çakışma/karantina listesi (indeksli olmayan dosyalar); yalnız masaüstü.
+    fn problems(&self) -> BoxFuture<'_, Result<MemoryProblemList, MemoryError>>;
     fn shadow_report(
         &self,
         since_days: Option<u32>,
@@ -132,21 +134,50 @@ impl std::fmt::Debug for TelegramCaptureRequest {
     }
 }
 
+/// Telegram çağıran bağlamı: ağ geçidinin doğruladığı kullanıcı ve özel sohbet. Uygulama katmanı
+/// `user_id > 0 && user_id == private_chat_id` ve izinli kullanıcı şartını yeniden denetler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TelegramCaller {
+    pub user_id: i64,
+    pub private_chat_id: i64,
+}
+
+impl TelegramCaller {
+    /// Özel sohbette kullanıcının kendisi (chat kimliği = kullanıcı kimliği).
+    pub fn private(user_id: i64) -> Self {
+        Self { user_id, private_chat_id: user_id }
+    }
+}
+
+/// Telegram'da onay düğmesi sunulabilecek bekleyen öneri: yalnız kimlik ve aday hash'i; aday
+/// içeriği taşımaz (Telegram bildirimi dar kalır).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSuggestionRef {
+    pub id: MemoryId,
+    pub candidate_hash: Sha256Hash,
+}
+
 /// Telegram'a açılan dar giriş noktaları (`GatewayApplication` içine eklenecek). Genel IPC
 /// yönlendirmesi değildir; uygulama katmanı üçlü kimlik filtresini yeniden denetler ve
 /// düzenleme/silme/restore/purge sunmaz. `/not` içeriği otomatik `remote_allowed=true` olmaz.
 pub trait MemoryTelegramPort: Send + Sync {
-    fn capture_memory(&self, user_id: i64, request: TelegramCaptureRequest) -> BoxFuture<'_, Result<MemoryItemView, MemoryError>>;
-    fn search_memory(&self, user_id: i64, query: String, limit: Option<u32>) -> BoxFuture<'_, Result<Vec<MemorySearchHit>, MemoryError>>;
+    fn capture_memory(&self, caller: TelegramCaller, request: TelegramCaptureRequest) -> BoxFuture<'_, Result<MemoryItemView, MemoryError>>;
+    fn search_memory(&self, caller: TelegramCaller, query: String, limit: Option<u32>) -> BoxFuture<'_, Result<Vec<MemorySearchHit>, MemoryError>>;
     /// Yalnız yeni not ekleyen aday; mevcut notu değiştirenler `Unauthorized(UseDesktop)` döner.
     fn resolve_memory_suggestion(
         &self,
-        user_id: i64,
+        caller: TelegramCaller,
         request_id: String,
         id: MemoryId,
         accept: bool,
         expected_candidate_hash: Sha256Hash,
     ) -> BoxFuture<'_, Result<MemorySuggestion, MemoryError>>;
+    /// Bekleyen, YALNIZ yeni not ekleyen öneriler (en çok 10, süzgeç SQL'de); mevcut notu değiştirenler dönmez.
+    /// `exclude`: çağıranın zaten istem gönderdiği öneri kimlikleri (en çok 1024); sonuç bunları atlar,
+    /// böylece beklemedeki ilk 10 öneri sonrakileri aç bırakmaz.
+    fn pending_suggestions(&self, caller: TelegramCaller, exclude: Vec<MemoryId>) -> BoxFuture<'_, Result<Vec<PendingSuggestionRef>, MemoryError>>;
+    /// Verilen öneri kimliklerinden hâlâ bekleyen olanlar (en çok 256); nonce tablosu temizliği için.
+    fn confirm_pending(&self, caller: TelegramCaller, ids: Vec<MemoryId>) -> BoxFuture<'_, Result<Vec<MemoryId>, MemoryError>>;
 }
 
 /// Motor requester'ının dar `memory_search`/`memory_get` aracı. Sohbet, proje, motor/audience ve
