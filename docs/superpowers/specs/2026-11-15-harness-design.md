@@ -271,6 +271,16 @@ ChatGPT/Codex masaüstü uygulamasının düzeni referans alınır, ama marka ve
 
 **Konsey** (Aşama 6): Aynı soruyu birden çok motora sorup cevapları karşılaştırmak ya da tartıştırmak. Ayrıntılı tasarım o aşamada yapılır.
 
+**Görev kaydı ve çalıştırma kimliği** [Ö] (2026-12-11; Orca `stablyai/orca` orkestrasyon katmanından esinlenildi, kod alınmadı):
+- Şefin işçiye verdiği her iş bir **görev** (iş tanımı, bağımlılıklar, durum: bekliyor / hazır / gönderildi / bitti / başarısız / engelli) ve her deneme ayrı kimlikli bir **gönderim** olarak `ultrond` veritabanında kalıcı tutulur. Durumu şefin bağlamı değil servis tutar; şef oturumu kapanınca da kayıt yaşar.
+- İşçi raporu yalnız kendi görev + gönderim kimliğiyle kabul edilir. Eski bir denemenin geç gelen raporu yeni denemeyi kapatamaz.
+- İşçi bitince tam olarak bir kez `bitti` bildirir. **Başarılı** = iş tamamlandı, kontroller sorun bulsa bile (sorunlar raporda listelenir); **başarısız** = işçi işi bitiremedi (erişim, eksik girdi, kota). Rapor vermeden kapanan işçinin gönderimi başarısız sayılır, görev yeniden `hazır` olur; üst üste başarısızlıkta devre kesici görevi kapatır.
+- Sessizlik, zaman aşımı ya da doğrulanamayan süreç durumu, işçinin öldüğünün kanıtı değildir. Süreç kapanışı kesin değilse durum `kayıp` olur; şef yeniden başlatmadan önce günlüğe bakar.
+- Şef işçileri başlatınca bekler; servis rapor, soru ya da duruş geldiğinde şefi uyandırır. Yoklama (polling) yapılmaz.
+- Görev tanımı şablonu: hedef ve teslim edilecek şey, değişiklik, kısıtlar, işçinin dokunabileceği dosyalar, işin bittiğini kanıtlayacak kontrol.
+- Bağımlılıklar bitince görev otomatik `hazır` olur; ama "sonuç iyiyse başlat" kararı bağımlılığa bırakılmaz, şef raporu okuyup kendisi başlatır.
+- Aynı dosyalara aynı anda yazan işçiler ayrı git worktree'lerinde çalışır.
+
 ### 6.7 Kota, token tasarrufu ve otomatik devam
 
 **Kota paneli** [K]: Motor başına 5 saatlik ve haftalık pencereler, sıfırlanma saatleri, kalan **sıfırlama hakları** (haftalık limiti bir kereye mahsus sıfırlama), API harcaması. Ana ekranda kısa hali, Telegram'da `/limit`.
